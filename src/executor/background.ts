@@ -16,8 +16,12 @@ interface Jobs {
 /** What the Executor uses of DSH's subagents: joining a worker's subagents that work, its subagents, and releasing them. */
 interface Subagents {
   waitForChildren(parent: Agent): Promise<boolean>
-  listChildren(parentSessionId: string): Promise<readonly { id: string }[]>
+  listChildren(parentSessionId: string): Promise<readonly { id: string; mode?: string }[]>
   drainChildren(parent: Agent, childIds: readonly string[]): Promise<void>
+}
+/** External executions have no local Agent; DSH publishes their release on the shared lifecycle bus. */
+interface SubagentEvents {
+  on(name: 'subagent/end', listener: (child: { id: string }) => void): () => void
 }
 /** How long a stop waits for a killed job to end, collecting its end so the worker is not woken to hear of it. */
 const KILL_WAIT_MS = 10_000
@@ -141,15 +145,45 @@ export async function collectJob(ctx: Context, sessionId: string, job: { id: str
 export async function stopSubagents(ctx: Context, agent: Agent, keepInbox = false): Promise<void> {
   const subagents = subagentsOf(ctx)
   if (!subagents) return
-  // The catalog lists every subagent the Session had; one that ended has no agent.
-  const live = (await subagents.listChildren(agent.id)).map(child => child.id).filter(id => ctx.agents.get(id as SessionId))
-  if (!live.length) return
-  try { await until(subagents.drainChildren(agent, live), undefined, DRAIN_LIMIT_MS) }
-  finally {
-    if (agent.status !== 'idle') cancelled.add(agent)
-    agent.cancel({ kind: 'user' }, { keepInbox })
-    await until(agent.whenIdle(), undefined, DRAIN_LIMIT_MS)
+  // Catalog entries survive completion. drainChildren accepts external ids and ignores absent activations; only a real
+  // release publishes an end after delivering its result. A historical external entry must not cancel the worker.
+  const external = new Set<string>(), ended = new Set<string>()
+  let cancel = false
+  // Observe before the asynchronous catalog read. Cordis admits no new listeners during unload; that path already stops
+  // the worker, so conservatively cancel after draining external candidates instead of skipping their cleanup.
+  let observing = true, unsubscribe = () => {}
+  try { unsubscribe = (ctx as unknown as SubagentEvents).on('subagent/end', child => { ended.add(child.id) }) }
+  catch (error) {
+    if (!error || typeof error !== 'object' || !('code' in error) || error.code !== 'INACTIVE_EFFECT') throw error
+    observing = false
   }
+  const failures: unknown[] = []
+  try {
+    const children = await subagents.listChildren(agent.id)
+    for (const child of children) if (child.mode === 'external') external.add(child.id)
+    const local = children.filter(child => ctx.agents.get(child.id as SessionId)).map(child => child.id)
+    const selected = [...new Set([...local, ...external])]
+    cancel = local.length > 0 || (!observing && external.size > 0)
+    if (selected.length && await until(subagents.drainChildren(agent, selected), undefined, DRAIN_LIMIT_MS) === false) {
+      cancel = true
+      failures.push(new Error(`Releasing the subagents of ${agent.id} timed out after ${DRAIN_LIMIT_MS} ms`))
+    }
+  } catch (error) { failures.push(error) }
+  finally {
+    unsubscribe()
+    cancel ||= [...external].some(id => ended.has(id))
+    if (cancel) {
+      try {
+        if (agent.status !== 'idle') cancelled.add(agent)
+        agent.cancel({ kind: 'user' }, { keepInbox })
+        if (await until(agent.whenIdle(), undefined, DRAIN_LIMIT_MS) === false) {
+          failures.push(new Error(`Stopping the subagent result turn of ${agent.id} timed out after ${DRAIN_LIMIT_MS} ms`))
+        }
+      } catch (error) { failures.push(error) }
+    }
+  }
+  if (failures.length === 1) throw failures[0]
+  if (failures.length) throw new AggregateError(failures, `Stopping the subagents of ${agent.id} failed`)
 }
 
 /**

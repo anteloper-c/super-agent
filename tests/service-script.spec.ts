@@ -6,7 +6,7 @@ import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, expect, it } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 let root: string
 let server: Server | undefined
@@ -61,7 +61,11 @@ async function answering(state: unknown = READY, always = false): Promise<string
     response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(state))
   })
   await new Promise<void>(resolve => server!.listen(0, '127.0.0.1', resolve))
-  return `http://127.0.0.1:${(server!.address() as AddressInfo).port}`
+  const url = `http://127.0.0.1:${(server!.address() as AddressInfo).port}`
+  // On some hosts the loopback route becomes reachable after listen's callback. Any HTTP response, including the
+  // pre-launch 503, confirms the fixture is reachable before testing the service's one-shot health check.
+  await vi.waitFor(async () => { await (await fetch(url)).arrayBuffer() }, { timeout: 5000 })
+  return url
 }
 const status = async (profile: string, url = 'http://127.0.0.1:9') =>
   JSON.parse((await run('status', '--profile', profile, '--url', url)).stdout) as { pids: number[]; manually_stopped: boolean }

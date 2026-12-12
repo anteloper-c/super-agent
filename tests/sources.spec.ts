@@ -5,7 +5,7 @@ import { backfillChat, consumerRetry, feishuKind, feishuTriggerId, feishuRef, fe
 import { KV } from '../src/kv.ts'
 import { apply as applyFeishu, pollThreads as pollFeishuThreads } from '../src/sources/feishu.ts'
 import { runFeishu } from '../src/sources/feishu-loops.ts'
-import { commentTrigger, githubAddress, githubChannel, issueTrigger, type GithubComment, type GithubIssue } from '../src/sources/github-trigger.ts'
+import { commentTrigger, githubAddress, githubChannel, isTaskCommand, issueTrigger, type GithubComment, type GithubIssue } from '../src/sources/github-trigger.ts'
 import { claimPull, observePull, pullEndNotices, pullOf, ticketBranch, type Pull } from '../src/sources/github-pull.ts'
 import { ciCounts, ciFact, ciSummary } from '../src/sources/github-read.ts'
 import { apply as applyGithub, githubKind, pollFailure, pollRound } from '../src/sources/github.ts'
@@ -1023,7 +1023,7 @@ it('reports GitHub as failing only after the configured number of consecutive fa
   expect(pollFailure(1, 3, eof)).toBeUndefined()
   expect(pollFailure(2, 3, eof)).toBeUndefined()
   expect(pollFailure(3, 3, eof)).toEqual({ state: 'error', detail: '3 consecutive failed polls; last: Error: Get "https://api.github.com/x": EOF', code: 'pollFailures', values: { count: '3', error: 'Error: Get "https://api.github.com/x": EOF' } })
-  expect(githubKind.schema.parse({})).toEqual({ repository: '', cli: '', pollSeconds: 60, failuresBeforeError: 3, observeIssues: false,
+  expect(githubKind.schema.parse({})).toEqual({ repository: '', cli: '', pollSeconds: 60, failuresBeforeError: 3, commandsOnly: false, observeIssues: false,
     observePulls: false, observeComments: false, observeCi: false })
 })
 describe('feishu event consumer', () => {
@@ -1089,12 +1089,14 @@ describe('feishu event consumer', () => {
   it('takes in the event lines it reads, records each chat as direct or not, and reports a malformed line without stopping', async () => {
     writeFileSync(join(dir, 'events'), [event('om_1', 'oc_group', 'group'), event('om_2', 'oc_dm', 'p2p'), 'not json',
       event('om_3', 'oc_group', 'group')].join('\n') + '\n')
-    const { ctx, health, store } = consumerSource(cli('events'))
+    const { ctx, store } = consumerSource(cli('events'))
+    const report = vi.spyOn(ctx, 'report')
     running = runFeishu(ctx, controller.signal)
     await vi.waitFor(() => expect(store.triggers.get(feishuTriggerId('om_3'))).toBeDefined(), until)
     expect(['om_1', 'om_2'].map(id => store.triggers.get(feishuTriggerId(id))?.meta.direct)).toEqual([false, true])
     expect(store.get(KV.feishu.chats)).toEqual({ oc_group: false, oc_dm: true })
-    expect(health.feishu).toMatchObject({ state: 'error', detail: expect.stringContaining('JSON') })
+    // stdout events and stderr readiness have no shared ordering; the malformed line must still be reported.
+    expect(report).toHaveBeenCalledWith('feishu', expect.objectContaining({ state: 'error', detail: expect.stringContaining('JSON') }))
     controller.abort(); await running; store.close()
   }, 20_000)
   it('drops the events it reads once the Source is off', async () => {
@@ -1183,6 +1185,161 @@ describe('feishu event consumer', () => {
     await vi.waitFor(() => expect(health.feishu).toMatchObject({ state: 'ready' }), until)
     controller.abort(); await running; store.close()
   }, 20_000)
+})
+
+describe('GitHub task-command mode', () => {
+  const active: ReturnType<typeof host>[] = []
+  beforeEach(() => { vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date('2026-12-12T12:00:00Z')) })
+  afterEach(() => { active.splice(0).forEach(h => h.store.close()); vi.useRealTimers(); vi.restoreAllMocks() })
+  const stamp = (minutes: number) => new Date(Date.now() - 3_600_000 + minutes * 60_000).toISOString()
+  function commandsHost() {
+    const h = host(); active.push(h)
+    const settings = h.store.settings()
+    h.store.saveSettings({ ...settings, sources: { ...settings.sources, github: { enabled: true, config: { commandsOnly: true } } },
+      policy: { ...settings.policy, sources: { ...settings.policy.sources, github: { allowed: [{ id: 'agent-bot' }], admission: {} } } } })
+    for (const stream of ['issues', 'comments', 'review-comments']) h.state.set(KV.github.stream(stream), { since: stamp(0), started: { commands: stamp(0) } })
+    h.state.set(KV.github.since, stamp(0))
+    return h
+  }
+  const comment = (id: number, body: string, login = 'agent-bot', number = 7): GithubComment & { issue_url: string } => ({ id, body,
+    user: { login, type: 'User' }, created_at: stamp(id), updated_at: stamp(id),
+    html_url: `https://github.com/acme/widgets/issues/${number}#issuecomment-${id}`,
+    issue_url: `https://api.github.com/repos/acme/widgets/issues/${number}` })
+  const issue = (number: number, body: string, login = 'agent-bot'): GithubIssue => ({ ...comment(number, body, login),
+    number, title: `Issue ${number}`, state: 'open', created_at: stamp(number), html_url: `https://github.com/acme/widgets/issues/${number}` })
+
+  it('requires a first-line command with a request, never quoted commands, prefix lookalikes or marked output', () => {
+    for (const body of ['/super-agent Fix it', '/super-agent\n修复这个问题', '/super-agent\r\nFix it']) expect(isTaskCommand(body)).toBe(true)
+    for (const body of ['/super-agent', '/super-agent  \n ', '/super-agent-other fix', '> /super-agent fix', '```\n/super-agent fix\n```',
+      '\n/super-agent fix', ' /super-agent fix', '/super-agent fix\n<!-- dsh-superagent:reply-1 -->',
+      '/super-agent fix\n<!-- DSH-SUPERAGENT:another-message -->']) expect(isTaskCommand(body)).toBe(false)
+    const trigger = commentTrigger(comment(1, '/super-agent Fix it', 'AGENT-BOT'), { number: 7, isPr: false }, 'conversation', 'agent-bot', true)
+    expect(trigger).toMatchObject({ human: true, addressed: 'mention', meta: { taskCommand: true } })
+    expect(commentTrigger(comment(1, '/super-agent Fix it'), { number: 7, isPr: false }, 'conversation', 'agent-bot').human).toBe(false)
+  })
+
+  it('polls commands without notifications or observation switches, drops public noise and its own PR description, and deduplicates retries', async () => {
+    const h = commandsHost()
+    const good = comment(1, '/super-agent Fix this issue')
+    const inline = { ...comment(2, '/super-agent Fix this line'), pull_request_url: 'https://api.github.com/repos/acme/widgets/pulls/8',
+      html_url: 'https://github.com/acme/widgets/pull/8#discussion_r2', path: 'src/a.ts', line: 3 }
+    const reads = github(h, { notifications: [], issues: [issue(3, '/super-agent Implement this'), issue(4, 'ordinary issue'),
+      { ...issue(5, '/super-agent Quoted original request'), pull_request: { url: 'x' } }, issue(6, '/super-agent Fix', 'stranger')],
+      'issues/comments': [good, comment(3, '@agent-bot Please fix'), comment(4, '/super-agent Expand the scope', 'stranger'),
+        comment(5, '/super-agent Fix\n<!-- dsh-superagent:output -->'),
+        { ...comment(6, '/super-agent Fix'), user: { login: 'agent-bot', type: 'Bot' } }], 'pulls/comments': [inline] })
+    await pollRound(h)
+    expect(h.receive.mock.calls.map(([trigger]) => [trigger.meta.kind, trigger.meta.number])).toEqual([['issue', 3], ['conversation', 7], ['inline', 8]])
+    expect(h.receive.mock.calls.every(([trigger]) => trigger.human && trigger.addressed === 'mention')).toBe(true)
+    expect(bare(reads)).toEqual(expect.arrayContaining(['issues', 'issues/comments', 'pulls/comments']))
+    expect(h.sources.scope(h.receive.mock.calls[0]![0])).toMatchObject({ listened: true, observed: false })
+    const count = h.receive.mock.results.length
+    await pollRound(h)
+    expect(await Promise.all(h.receive.mock.results.slice(count).map(result => result.value))).toEqual(['duplicate', 'duplicate', 'duplicate'])
+    expect(h.state.get(KV.github.stream('comments'))).toMatchObject({ since: cursorAt(stamp(6)), started: { commands: stamp(0) } })
+  })
+
+  it('applies the same authorization and output rules to notifications and subscribed follow-ups before reaching workers', async () => {
+    const h = commandsHost()
+    h.store.tickets.save({ ...openTicket('ticket'), assignments: [{ id: 'a', state: 'running', createdAt: stamp(0) }] })
+    subscribed(h, { source: 'github', id: '7' }, { number: 7, isPr: false })
+    const good = comment(1, '/super-agent Continue the fix')
+    const comments = [good, comment(2, '/super-agent New requirement', 'stranger'), comment(3, 'Add more work'),
+      comment(4, '/super-agent Echo\n<!-- dsh-superagent:reply -->')]
+    const routes = { notifications: [notification(7)], issues: [], 'issues/comments': [good], 'pulls/comments': [],
+      'issues/7': issue(7, 'Existing discussion'), 'issues/7/comments': comments }
+    github(h, routes)
+    await pollRound(h)
+    expect(h.store.tickets.get('ticket')!.inputs).toHaveLength(1)
+    expect(h.executor.deliver).toHaveBeenCalledTimes(1)
+    expect(await Promise.all(h.receive.mock.results.map(result => result.value))).toEqual(['stored', 'duplicate'])
+    // Removing the sender must block even an existing subscription, which otherwise bypasses the assessment gate.
+    const settings = h.store.settings()
+    h.store.saveSettings({ ...settings, policy: { ...settings.policy, sources: { ...settings.policy.sources, github: { allowed: [], admission: {} } } } })
+    const followup = { ...comment(8, '/super-agent Continue after removal'), created_at: new Date().toISOString(), updated_at: new Date().toISOString() }
+    routes['issues/7/comments'] = [followup]
+    routes['issues/comments'] = [followup]
+    h.receive.mockClear(); vi.mocked(h.executor.deliver).mockClear()
+    await pollRound(h)
+    expect(h.receive).not.toHaveBeenCalled()
+    expect(h.executor.deliver).not.toHaveBeenCalled()
+    expect(h.store.tickets.get('ticket')!.inputs).toHaveLength(1)
+  })
+
+  it('shares Issue command identities across notification and repository reads and never imports edited old Issue bodies', async () => {
+    const h = commandsHost()
+    const fresh = issue(7, '/super-agent Fix this')
+    const old = { ...issue(8, '/super-agent Added by edit'), created_at: stamp(-5) }
+    github(h, { notifications: [notification(7), notification(8)], issues: [fresh, old], 'issues/7': fresh, 'issues/8': old,
+      'issues/comments': [], 'pulls/comments': [] })
+    await pollRound(h)
+    expect(h.receive.mock.calls.map(([trigger]) => trigger.meta.number)).toEqual([7, 7])
+    expect(await Promise.all(h.receive.mock.results.map(result => result.value))).toEqual(['stored', 'duplicate'])
+  })
+
+  it('keeps the activation baseline across a failed first poll and starts afresh when command mode is re-enabled', async () => {
+    const h = commandsHost()
+    for (const stream of ['issues', 'comments', 'review-comments']) h.state.set(KV.github.stream(stream), undefined)
+    vi.useFakeTimers({ toFake: ['Date'] })
+    const first = Date.now()
+    const routes: Record<string, unknown> = { notifications: [], issues: [], 'issues/comments': refused(503, 'temporary'), 'pulls/comments': [] }
+    github(h, routes)
+    await expect(pollRound(h)).rejects.toThrow('temporary')
+    expect(h.state.get(KV.github.stream('comments'))?.started.commands).toBe(new Date(first).toISOString())
+    vi.setSystemTime(first + 120_000)
+    routes['issues/comments'] = [{ ...comment(1, '/super-agent Posted during the outage'), created_at: new Date(first + 60_000).toISOString(), updated_at: new Date(first + 60_000).toISOString() }]
+    await pollRound(h)
+    expect(h.receive).toHaveBeenCalledTimes(1)
+    const settings = h.store.settings()
+    h.store.saveSettings({ ...settings, sources: { ...settings.sources, github: { enabled: true, config: {} } } })
+    await pollRound(h)
+    expect(h.state.get(KV.github.stream('comments'))).toBeUndefined()
+    h.store.saveSettings(settings); h.receive.mockClear()
+    vi.setSystemTime(first + 240_000)
+    await pollRound(h)
+    expect(h.receive).not.toHaveBeenCalled()
+    expect(h.state.get(KV.github.stream('comments'))?.started.commands).toBe(new Date(first + 240_000).toISOString())
+  })
+
+  it.each([true, false])('does not ingest or move a stream cursor when command mode changes during its API read (initially %s)', async initial => {
+    const h = commandsHost()
+    const settings = h.store.settings()
+    h.store.saveSettings({ ...settings, sources: { ...settings.sources, github: { enabled: true, config: { commandsOnly: initial, observeComments: true } } } })
+    const baseline = { since: stamp(0), started: { comments: stamp(0), ...(initial ? { commands: stamp(0) } : {}) } }
+    h.state.set(KV.github.stream('comments'), baseline)
+    const received = comment(1, '/super-agent Fix it', 'alice')
+    github(h, { notifications: [], issues: [], 'pulls/comments': [], 'issues/comments': () => {
+      const current = h.store.settings()
+      h.store.saveSettings({ ...current, sources: { ...current.sources, github: { enabled: true, config: { commandsOnly: !initial, observeComments: true } } } })
+      return [received]
+    } })
+    await pollRound(h)
+    expect(h.receive).not.toHaveBeenCalled()
+    expect(h.state.get(KV.github.stream('comments'))).toEqual(baseline)
+  })
+
+  it('rejects every PR description in command mode, including another allowed account, while comments still work', async () => {
+    const h = commandsHost(), settings = h.store.settings()
+    h.store.saveSettings({ ...settings, policy: { ...settings.policy, sources: { ...settings.policy.sources,
+      github: { allowed: [{ id: 'agent-bot' }, { id: 'alice' }], admission: {} } } } })
+    const pr = { ...openPull(9), user: { login: 'alice', type: 'User' }, body: '/super-agent PR delivery text', created_at: stamp(1) }
+    github(h, { notifications: [notification(9, 'pulls')], issues: [{ ...issue(9, pr.body, 'alice'), pull_request: { url: 'x' } }],
+      'issues/comments': [], 'pulls/comments': [], 'pulls/9': pr,
+      'issues/9/comments': [comment(2, '/super-agent Please review the PR', 'alice', 9)] })
+    await pollRound(h)
+    expect(h.receive.mock.calls.map(([trigger]) => trigger.meta.kind)).toEqual(['conversation'])
+  })
+
+  it('ignores default-branch CI even if observation is enabled, and keeps bound-PR CI in scope', async () => {
+    const h = commandsHost(), settings = h.store.settings()
+    h.store.saveSettings({ ...settings, sources: { ...settings.sources, github: { enabled: true, config: { commandsOnly: true, observeCi: true } } } })
+    const reads = github(h, { notifications: [], issues: [], 'issues/comments': [], 'pulls/comments': [] })
+    await pollRound(h)
+    expect(h.receive).not.toHaveBeenCalled()
+    expect(bare(reads)).not.toContain('')
+    expect(h.sources.scope({ source: 'github', meta: { ci: true, branch: 'main' } })).toEqual({ listened: false, reason: 'command_required' })
+    expect(h.sources.scope({ source: 'github', meta: { ci: true, number: 7, isPr: true } })).toMatchObject({ listened: true })
+  })
 })
 
 describe('observing the GitHub repository', () => {

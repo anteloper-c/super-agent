@@ -8,6 +8,7 @@ import { SettingsSchema } from '../src/policy.ts'
 import { Commands } from '../src/infra/commands.ts'
 import { deferred, waitUntil } from './fixtures/async.ts'
 import { CHAT, MEMBER, feishu, startRuntime, type Host } from './fixtures/host.ts'
+import { commentTrigger } from '../src/sources/github-trigger.ts'
 
 let h: Host
 beforeEach(async () => { h = await startRuntime() })
@@ -27,6 +28,28 @@ const idle = (sessionId: string) => {
   agent.status = 'idle'
   h.ctx.emit('agent/status', { agent, status: 'idle' } as never)
 }
+
+it('invalidates an in-flight ordinary mention when GitHub command mode is enabled, and refuses its later accept or requeue', async () => {
+  const trigger = commentTrigger({ id: 900, body: '@agent-bot Implement the change', user: { login: 'alice', type: 'User' },
+    created_at: new Date().toISOString(), html_url: 'https://github.com/acme/widgets/issues/7#issuecomment-900' },
+  { number: 7, isPr: false }, 'conversation', 'agent-bot')
+  h.runtime.receive(trigger)
+  await h.runtime.idle()
+  expect(h.runtime.store.threads.get('github:7')?.evaluating).toBeDefined()
+  const source = h.runtime.sources.instance('github')!
+  const saved = await h.runtime.settings.save('source:github', { enabled: true, config: { ...source.config, commandsOnly: true } },
+    h.runtime.store.blockRevision('source:github'), 'panel')
+  expect(saved.policy_changed).toBe(true)
+  await h.runtime.idle()
+  expect(h.runtime.store.threads.get('github:7')?.evaluating).toBeUndefined()
+  await expect(h.route({ kind: 'accept', trigger_id: trigger.id, title: 'old request', worktree_name: 'old-request',
+    acknowledgement: 'Accepted' })).rejects.toThrow()
+  h.runtime.engine.reevaluate(trigger.id)
+  await h.runtime.idle()
+  await expect(h.route({ kind: 'accept', trigger_id: trigger.id, title: 'old request', worktree_name: 'old-request',
+    acknowledgement: 'Accepted' })).rejects.toThrow()
+  expect(h.runtime.store.tickets.list()).toEqual([])
+})
 
 it('evaluates a message that arrives on a thread while an earlier candidate\'s card waits for its link, in the thread\'s next Eval', async () => {
   const gate = deferred()

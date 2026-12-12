@@ -67,7 +67,7 @@ it('keeps the Policy to its rules and each Source\'s part, in that Source\'s own
   expect(text()).toContain('名单内的人 @ 机器人或私聊机器人，总是明确的请求')
   await click(find(zh['source.github'], '.dt-subtab'))
   expect(text()).toContain('能发起工作的 GitHub 账号')
-  expect(text()).toContain('名单里的账号在 Issue 或评论里 @ 智能体的账号。')
+  expect(text()).toContain('默认由名单里的账号在 Issue 或评论里 @ 智能体；开启“只接收明确派单指令”后，必须以 /super-agent 开始首行。')
   // A saved account shows as its id; only a row being added is a field.
   expect(all('.dt-part .dt-rows-item .dt-row-label').map(label => label.textContent)).toEqual(['alice'])
 })
@@ -162,10 +162,10 @@ it('lists each Source\'s bots next to its people and saves them, and sets the Gi
   await click(tab(zh['tab.settings']))
   // The GitHub Source receives only what is addressed to the agent until a switch opens a scope of the repository.
   const github = all('.dt-card').find(card => card.querySelector('.dt-card-title')?.textContent === 'GitHub')!
-  expect([...github.querySelectorAll('.dt-switch-row')].map(row => row.textContent)).toEqual(['接收仓库里的新 Issue', '接收仓库里的新 PR',
+  expect([...github.querySelectorAll('.dt-switch-row')].map(row => row.textContent)).toEqual(['只接收明确派单指令', '接收仓库里的新 Issue', '接收仓库里的新 PR',
     '接收仓库里的评论', '接收默认分支的 CI'])
-  expect([...github.querySelectorAll('[role="switch"]')].slice(1).map(item => item.getAttribute('aria-checked'))).toEqual(['false', 'false',
-    'false', 'false'])
+  expect([...github.querySelectorAll('.dt-switch-row [role="switch"]')].map(item => item.getAttribute('aria-checked'))).toEqual(['false', 'false',
+    'false', 'false', 'false'])
   await click(find(zh['term.eval'], '.dt-settings-link'))
   const lists = () => all('.dt-part > .dt-field .dt-subhead .dt-field-head').map(head => head.firstChild?.textContent)
   const list = (label: string) => all('.dt-part > .dt-field').find(item => item.textContent?.startsWith(label))!
@@ -197,7 +197,7 @@ it('shows the GitHub Source\'s switches for what it receives across the reposito
   await click(tab(en['tab.settings']))
   const github = all('.dt-card').find(card => card.querySelector('.dt-card-title')?.textContent === 'GitHub')!
   expect([...github.querySelectorAll('.dt-switch-row')].map(row => [row.textContent, row.querySelector('[role="switch"]')
-    ?.getAttribute('aria-checked')])).toEqual([['Receive new Issues in the repository', 'true'],
+    ?.getAttribute('aria-checked')])).toEqual([['Receive task commands only', 'false'], ['Receive new Issues in the repository', 'true'],
     ['Receive new pull requests in the repository', 'false'], ['Receive comments in the repository', 'false'],
     ['Receive the default branch\'s CI', 'true']])
   await click(find('Receive comments in the repository', '[role="switch"]'))
@@ -211,4 +211,30 @@ it('shows the GitHub Source\'s switches for what it receives across the reposito
   // CI has no sender: its one cell is that of a message off the list that does not mention the agent.
   expect(field('Default branch CI · Not on the list · no mention')).toBeTruthy()
   expect(all('.dt-admission thead th').map(cell => cell.textContent)).toContain(en.admissionAddressed)
+})
+
+it('saves command mode from the Source panel without enabling the Source, repository observation or changing its allowed users', async () => {
+  server.settings.sources.github = { ...server.settings.sources.github!, enabled: false }
+  const before = structuredClone(server.settings.sources.github)
+  const policy = structuredClone(server.settings.policy)
+  await mount(en)
+  await click(tab(en['tab.settings']))
+  const commandSwitch = () => find('Receive task commands only', '#dt-source-github [role="switch"]')
+  expect(commandSwitch().getAttribute('aria-checked')).toBe('false')
+  await click(commandSwitch())
+  expect(commandSwitch().getAttribute('aria-checked')).toBe('true')
+  expect(server.settings.sources.github!.config.commandsOnly).not.toBe(true)
+  await click(find(en.save, '#dt-source-github button'))
+  expect(server.requests.filter(request => request.method === 'PUT')).toEqual([expect.objectContaining({
+    path: 'settings/source:github', body: { revision: 0, value: expect.objectContaining({ enabled: false,
+      config: expect.objectContaining({ ...before.config, commandsOnly: true }) }) } })])
+  expect(server.settings.sources.github).toMatchObject({ enabled: false, config: { ...before.config, commandsOnly: true,
+    observeIssues: false, observePulls: false, observeComments: false, observeCi: false } })
+  expect(server.settings.policy).toEqual(policy)
+  await remount(en)
+  expect(commandSwitch().getAttribute('aria-checked')).toBe('true')
+  await click(commandSwitch())
+  await click(find(en.save, '#dt-source-github button'))
+  expect(server.settings.sources.github).toMatchObject({ enabled: false, config: { commandsOnly: false } })
+  expect(server.revisions['source:github']).toBe(2)
 })

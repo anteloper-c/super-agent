@@ -105,8 +105,24 @@ it('tells a dsh-superagent that is starting from a browser that cannot write on 
   expect(limit().disabled).toBe(true)
   await act(async () => { publish({ status: 'ready' }) })
   expect(limit().disabled).toBe(false)
-  await act(async () => { publish({ mode: 'memory', status: 'unavailable', writable: false }) })
+  await act(async () => { publish({ ...{ mode: 'memory' as const }, status: 'unavailable', writable: false }) })
   expect(text()).toContain(zh.deploymentReadOnly)
+})
+
+it('uses writable and status for a current DSH form without the legacy memory-mode field', async () => {
+  const { form: current, publish } = fakeForm(false)
+  Reflect.deleteProperty(current.getSnapshot(), 'mode')
+  server.form = current
+  at({ page: 'settings', query: { group: 'deployment' } })
+  await mount()
+  const limit = () => field<HTMLInputElement>(zh.deploymentPromptMaxChars)
+  expect(limit().disabled).toBe(true)
+  expect(text()).toContain(zh.deploymentReadOnly)
+  await act(async () => { publish({ writable: true }) })
+  expect(limit().disabled).toBe(false)
+  await act(async () => { publish({ status: 'unavailable', writable: false }) })
+  expect(limit().disabled).toBe(true)
+  expect(text()).toContain(zh.deploymentUnavailable)
 })
 
 it('reads the state every second after a setup check, until dsh-superagent stopped answering and answers again', async () => {
