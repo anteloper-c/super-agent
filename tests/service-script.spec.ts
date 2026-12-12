@@ -88,6 +88,23 @@ it('takes no `dsh plugin` command of the profile for its service', async () => {
     `${service} node node /opt/my tools/dsh --profile superagent --no-open`)
   expect(await status('superagent')).toMatchObject({ pids: [service] })
 })
+it('recognizes Node MainThread processes without duplicating or stopping other profiles and plugin commands', async () => {
+  const pid = sleeper(), other = sleeper(), plugin = sleeper()
+  processes(`${pid} MainThread node /opt/dsh --profile superagent --no-open`,
+    `${other} MainThread node /opt/dsh --profile other --no-open`,
+    `${plugin} MainThread node /opt/dsh plugin --profile superagent add link:/x`)
+  const url = await answering(READY, true)
+  const checked = await run('status', '--url', url)
+  expect(checked.code).toBe(0)
+  expect(JSON.parse(checked.stdout)).toMatchObject({ pids: [pid] })
+  expect(await run('start', '--url', url, '--timeout', '2'))
+    .toMatchObject({ code: 0, stdout: expect.stringContaining('already running') })
+  expect(existsSync(join(root, 'tmux.log'))).toBe(false)
+  expect(await run('stop', '--stop-timeout', '5')).toMatchObject({ code: 0 })
+  expect(() => process.kill(pid, 0)).toThrow()
+  expect(() => process.kill(other, 0)).not.toThrow()
+  expect(() => process.kill(plugin, 0)).not.toThrow()
+}, 20_000)
 it('records the service PID at start, and still refuses a second instance the scan finds', async () => {
   const url = await answering()
   const pid = sleeper()
