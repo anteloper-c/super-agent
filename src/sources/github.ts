@@ -49,7 +49,7 @@ export const githubKind: SourceKind<GithubConfig> = {
     { key: 'pollSeconds', type: 'number', advanced: true, min: 60, max: 3600, label: { zh: '轮询间隔 / 秒', en: 'Polling interval / seconds' }, hint: { zh: 'GitHub 要求更长间隔时以 GitHub 为准。', en: 'A longer interval requested by GitHub wins.' } },
     { key: 'failuresBeforeError', type: 'number', advanced: true, min: 1, max: 20, label: { zh: '连续失败几次后报告异常', en: 'Failed polls before reporting an error' }, hint: { zh: '单次网络中断会在下一次轮询时自动重试，不必报告。', en: 'A single network interruption is retried on the next poll and need not be reported.' } },
     { key: 'commandsOnly', type: 'switch', label: { zh: '只接收明确派单指令', en: 'Receive task commands only' },
-      hint: { zh: '仅接收允许名单中普通用户以 /super-agent 开头的首行指令，包括智能体自己的账号。自动轮询新 Issue 正文及 Issue/PR 评论，不依赖通知；PR 正文、输出标记和普通讨论不会派单。', en: 'Only allowed human accounts may send a request beginning with /super-agent on its first line, including the agent account itself. Polls new Issue bodies and Issue/PR comments without relying on notifications. PR descriptions, marked output and ordinary discussion never dispatch work.' } },
+      hint: { zh: '仅接收允许名单中普通用户以 /yuer00 开头的首行指令，包括智能体自己的账号。自动轮询新 Issue 正文及 Issue/PR 评论，不依赖通知；PR 正文、输出标记和普通讨论不会派单。', en: 'Only allowed human accounts may send a request beginning with /yuer00 on its first line, including the agent account itself. Polls new Issue bodies and Issue/PR comments without relying on notifications. PR descriptions, marked output and ordinary discussion never dispatch work.' } },
     { key: 'observeIssues', type: 'switch', label: { zh: '接收仓库里的新 Issue', en: 'Receive new Issues in the repository' },
       hint: { zh: '打开后，没有 @ 智能体的新 Issue 也会收到，由策略的接收表决定是否成为候选。从打开的时候开始，不读以前的。', en: 'New Issues that do not mention the agent are received too, and the Policy\'s admission table decides whether they become candidates. Starts when switched on; earlier ones are not read.' } },
     { key: 'observePulls', type: 'switch', label: { zh: '接收仓库里的新 PR', en: 'Receive new pull requests in the repository' },
@@ -82,7 +82,7 @@ export const githubKind: SourceKind<GithubConfig> = {
     { key: 'bots', type: 'rows', label: { zh: '评论可以成为候选的机器人', en: 'Bots whose comments may become candidates' },
       hint: { zh: '名单里的机器人账号（例如 dependabot[bot]）的评论在来源收到时成为推断的候选，交给评估：评论 @ 了智能体，或者打开了“接收仓库里的评论”。它们不能发起明确的请求，也不能停止工单；其他机器人的评论不接收。', en: 'A comment of a bot account on this list, such as dependabot[bot], becomes an inferred candidate for an assessment when the Source receives it: when it mentions the agent, or with Receive comments in the repository on. Such a comment never makes an explicit request or stops a ticket; other bots\' comments are not admitted.' },
       columns: [{ key: 'id', type: 'text', label: { zh: '账号', en: 'Account' }, pattern: '[A-Za-z0-9\\-]+(\\[bot\\])?' }] }],
-    explicit: { zh: '默认由名单里的账号在 Issue 或评论里 @ 智能体；开启“只接收明确派单指令”后，必须以 /super-agent 开始首行。', en: 'By default, a listed account mentions the agent in an Issue or comment. With task commands only enabled, the first line must begin with /super-agent.' },
+    explicit: { zh: '默认由名单里的账号在 Issue 或评论里 @ 智能体；开启“只接收明确派单指令”后，必须以 /yuer00 开始首行。', en: 'By default, a listed account mentions the agent in an Issue or comment. With task commands only enabled, the first line must begin with /yuer00.' },
     rows(stored) {
       const config = GithubConfigSchema.partial().parse(stored)
       const note = (observed: boolean | undefined) => observed ? { zh: '全部', en: 'All' } : { zh: '仅 @', en: '@ only' }

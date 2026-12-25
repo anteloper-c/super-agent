@@ -71,9 +71,9 @@ it('reads an Issue or PR as its author, time, title, state, description and a PR
 it('keeps every history read as context only and marks shared-account output as automated, even when it quotes a command', async () => {
   const messages = [
     { id: 1, body: 'Please add an unrelated feature', user: { login: 'stranger', type: 'User' } },
-    { id: 2, body: '/super-agent Fix the requested behavior', user: { login: 'agent-bot', type: 'User' } },
-    { id: 3, body: '/super-agent Original request\n<!-- dsh-superagent:output -->', user: { login: 'agent-bot', type: 'User' } },
-    { id: 4, body: '/super-agent Unauthorized request', user: { login: 'stranger', type: 'User' } },
+    { id: 2, body: '/yuer00 Fix the requested behavior', user: { login: 'agent-bot', type: 'User' } },
+    { id: 3, body: '/yuer00 Original request\n<!-- dsh-superagent:output -->', user: { login: 'agent-bot', type: 'User' } },
+    { id: 4, body: '/yuer00 Unauthorized request', user: { login: 'stranger', type: 'User' } },
   ]
   vi.spyOn(commands, 'gh').mockResolvedValue(messages)
   const result = await readGithub(commands, 'github/issues/7/comments', { commandsOnly: true }) as { messages: { text: string; bot?: boolean }[] }
@@ -95,8 +95,8 @@ it('keeps every history read as context only and marks shared-account output as 
 })
 
 it('never presents the agent account\'s own PR description as a human command', async () => {
-  vi.spyOn(commands, 'gh').mockResolvedValue({ number: 9, id: 1, title: 'Fix', state: 'open', body: '/super-agent Quoted request',
+  vi.spyOn(commands, 'gh').mockResolvedValue({ number: 9, id: 1, title: 'Fix', state: 'open', body: '/yuer00 Quoted request',
     user: { login: 'agent-bot', type: 'User' }, created_at: '', html_url: 'https://github.com/acme/widgets/pull/9' })
   expect(await readGithub(commands, 'github/pulls/9', { commandsOnly: true })).toMatchObject({
-    text: expect.stringMatching(/^Context only:.*\n\n\/super-agent Quoted request$/) })
+    text: expect.stringMatching(/^Context only:.*\n\n\/yuer00 Quoted request$/) })
 })

@@ -49,7 +49,7 @@ export const isHumanLogin = (user: { login: string; type?: string }): boolean =>
 export const isSuperagentOutput = (body: string | null | undefined): boolean => /<!--\s*dsh-superagent\s*:/i.test(body ?? '')
 /** A task command starts the first line, outside quoted text or code, and includes a non-empty request. */
 export const isTaskCommand = (body: string | null | undefined): boolean =>
-  /^\/super-agent(?:[ \t]+|\r?\n)(?=\s*\S)/.test(body ?? '') && !isSuperagentOutput(body)
+  /^\/yuer00(?:[ \t]+|\r?\n)(?=\s*\S)/.test(body ?? '') && !isSuperagentOutput(body)
 /** Formats an inline review comment's file:line and the trailing lines of its diff hunk, which GitHub ends at the commented line. */
 export function reviewPlace(comment: GithubComment): string {
   const line = comment.line ?? comment.original_line
