@@ -1,8 +1,8 @@
 /** An authenticated local client dispatches explicit work and polls its ticket, with no outbound channel. */
 import { createHash, timingSafeEqual } from 'node:crypto'
 import { z } from 'zod'
-import { key, latestAssignment, threadKey, type Engine, type Ticket } from '../core/index.ts'
-import { allowedSender } from '../policy.ts'
+import { key, latestAssignment, threadKey, type Engine, type Ticket, type Trigger } from '../core/index.ts'
+import { allowedSender, DirectPolicySchema } from '../policy.ts'
 import type { SourceKind } from '../sources/kind.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
 import { preview, ticketCard } from './cards.ts'
@@ -15,7 +15,7 @@ const directKind: SourceKind = {
   description: { zh: '本机客户端通过认证后提交任务并查询结果。', en: 'Authenticated local clients submit tasks and poll results.' },
   schema: z.object({}).strict(), fields: [], health: [],
   policy: {
-    schema: z.object({ allowed: z.array(z.object({ id: z.literal(actor.id) }).strict()).max(1).default([]) }).strict(),
+    schema: DirectPolicySchema,
     fields: [{ key: 'allowed', type: 'rows', label: { zh: '允许的本机身份', en: 'Allowed local identity' },
       columns: [{ key: 'id', type: 'text', label: { zh: '身份', en: 'Identity' }, pattern: actor.id }] }],
     explicit: { zh: '添加 local 即允许持有令牌的客户端直接派单。', en: 'Add local to allow the token holder to dispatch explicit tasks.' },
@@ -40,13 +40,22 @@ interface DirectHost {
   lifetime: AbortSignal
 }
 
+/** Admission ceilings per state database. No history is evicted to make room for a new ID. */
+const limits = { reading: 8, pending: 16, open: 64, retained: 4096, bytes: 16 * 1024 * 1024 }
+
 function snapshot(ticket: Ticket, paused: boolean) {
-  const { state, pr_number } = ticketCard(ticket)
   const assignment = latestAssignment(ticket)
   if (!assignment) throw new DirectError(500, 'incomplete_task')
+  // A legacy retry may have retained an older question before the new assignment reported anything.
+  const { report } = assignment
+  const { state, pr_number } = ticketCard(report ? ticket : { ...ticket, attention: undefined })
+  // Failed and waiting reports can contain raw executor errors, subprocess output or an earlier report.
+  const summary = report && ['ready', 'progress', 'blocked', 'dropped'].includes(report.state) ? report.summary : null
+  const end = ticket.ended
   return { taskId: ticket.id, createdAt: ticket.createdAt, updatedAt: ticket.updatedAt, paused, state,
-    assignment: { id: assignment.id, state: assignment.state }, report: assignment.report ?? null,
-    question: ticket.attention?.question ?? null, prNumber: pr_number ?? null, ended: ticket.ended ?? null }
+    assignment: { id: assignment.id, state: assignment.state }, report: report ? { state: report.state, at: report.at, summary } : null,
+    question: report ? ticket.attention?.question ?? null : null, prNumber: pr_number ?? null,
+    ended: end ? { at: end.at, outcome: end.outcome, by: end.by } : null }
 }
 
 /** Mount the Source only when the operator provides a SHA-256 verifier. No plaintext token in the host configuration. */
@@ -55,6 +64,7 @@ export function directTasks(host: DirectHost, verifier: string | undefined) {
   const expected = Buffer.from(verifier, 'hex')
   const { store, sources, engine } = host
   sources.register(directKind)
+  let reading = 0
 
   function authorize() {
     if (host.lifetime.aborted) throw new DirectError(503, 'stopping')
@@ -79,7 +89,11 @@ export function directTasks(host: DirectHost, verifier: string | undefined) {
       const paused = authorize()
       return snapshot(lookup(id), paused)
     },
-    submit(body: unknown) {
+    async submit(read: () => Promise<unknown>) {
+      if (reading >= limits.reading) throw new DirectError(429, 'busy')
+      reading++
+      let body: unknown
+      try { body = await read() } finally { reading-- }
       const paused = authorize()
       const input = submission.safeParse(body)
       if (!input.success) throw new DirectError(400, 'invalid_task')
@@ -97,8 +111,14 @@ export function directTasks(host: DirectHost, verifier: string | undefined) {
         }
         if (!host.configured()) throw new DirectError(503, 'setup_pending')
         if (store.threads.get(threadKey(thread))) throw new DirectError(409, 'request_conflict')
-        const received = engine.receive({ id, source: actor.source, actor, threads: [thread], text, at: new Date().toISOString(),
-          addressed: 'direct', human: true, meta: {} })
+        const trigger: Trigger = { id, source: actor.source, actor, threads: [thread], text, at: new Date().toISOString(),
+          addressed: 'direct', human: true, meta: {} }
+        const usage = store.read.directUsage()
+        if (usage.retained >= limits.retained || usage.bytes + Buffer.byteLength(JSON.stringify(trigger)) > limits.bytes) {
+          throw new DirectError(429, 'retention_limit')
+        }
+        if (usage.open >= limits.open || usage.pending >= limits.pending) throw new DirectError(429, 'queue_full')
+        const received = engine.receive(trigger)
         if (received !== 'stored') throw new DirectError(403, 'not_admitted')
         // Use the Engine's gate-only Eval for an explicit dispatch. Its launch effect commits with the Trigger and Ticket.
         const title = preview(text.trim())

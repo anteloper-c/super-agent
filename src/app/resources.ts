@@ -17,6 +17,7 @@ import type { PromptVersion, Prompts } from './prompts.ts'
 import type { Sessions } from './sessions.ts'
 import type { Settings } from './settings.ts'
 import { KV } from '../kv.ts'
+import { visibleToWorker } from '../policy.ts'
 import type { Store } from './store.ts'
 import type { TextCache } from './cache.ts'
 
@@ -91,8 +92,9 @@ function list<T>({ offset, limit }: Read, fetch: (offset: number, count: number)
   return { items: items.slice(0, size), next_offset: items.length > size ? offset + size : null }
 }
 /** Check whether a worker session's ticket is authorized to read a trigger (via delivery, ticket origin, or followed thread). */
-const readable = (host: ResourceHost, ticket: Ticket, trigger: Trigger): boolean => reached(ticket, trigger, key => host.store.threads.get(key))
-  || ticket.origin.triggerIds.includes(trigger.id) || trigger.threads.some(ref => ticket.follows?.some(follow => follow.thread === threadKey(ref)))
+const readable = (host: ResourceHost, ticket: Ticket, trigger: Trigger): boolean => visibleToWorker(ticket, trigger)
+  && (reached(ticket, trigger, key => host.store.threads.get(key)) || ticket.origin.triggerIds.includes(trigger.id)
+    || trigger.threads.some(ref => ticket.follows?.some(follow => follow.thread === threadKey(ref))))
 const trigger = (host: ResourceHost, id: string, ticketId?: string): Trigger => {
   const found = host.store.triggers.get(id)
   if (!found) throw new UserError('unknownTrigger')
@@ -135,12 +137,14 @@ const ROUTES: readonly Route[] = [
     const thread = host.store.threads.get(rest)
     const ticket = ticketId ? host.store.tickets.get(ticketId) : undefined
     // Worker Sessions may only read threads their own ticket subscribes to or follows.
-    if (!thread || (ticketId && !(thread.subscriptions.includes(ticketId) || ticket?.follows?.some(follow => follow.thread === rest)))) {
+    if (!thread || (ticketId && (!ticket || !visibleToWorker(ticket, thread.ref)
+      || !(thread.subscriptions.includes(ticketId) || ticket.follows?.some(follow => follow.thread === rest))))) {
       throw new Error('Unknown or inaccessible thread')
     }
     const { store } = host
     const { read: _read, tickets: ids, ...card } = threadCard(thread, threadTitle(store, thread))
-    const page = list(read, (offset, count) => store.read.threadPage(thread.key, offset, count).map(triggerLine))
+    const page = list(read, (offset, count) => store.read.threadPage(thread.key, offset, count)
+      .filter(item => !ticket || visibleToWorker(ticket, item)).map(triggerLine))
     // Worker sessions cannot inspect other tickets or decisions on a shared thread.
     if (ticketId) return { ...card, ...page }
     const tickets = ids.flatMap(id => { const found = store.tickets.get(id); return found ? [ticketCard(found)] : [] })
@@ -264,6 +268,7 @@ const ROUTES: readonly Route[] = [
       // Render the input on demand with its resolved source link, matching either its short key or full input ID.
       const input = ticket.inputs.find(item => key(item.id) === part || item.id === part)
       const trigger = input?.kind === 'trigger' ? host.store.triggers.get(input.triggerId) : undefined
+      if (ticketId && trigger && !visibleToWorker(ticket, trigger)) throw new UserError('notReached')
       const card = trigger && input?.kind === 'trigger' ? triggerMessage(trigger, await host.sourceLink(trigger, signal), input.note) : undefined
       const message = input && inputMessage(input, card)
       if (message === undefined) throw new Error('Unknown ticket input')

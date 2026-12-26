@@ -379,6 +379,11 @@ export class Tickets extends EnginePart {
   }
   /** Add a pending Assignment; a failed delivery to the one before it no longer concerns the ticket. */
   private newAssignment(ticket: Ticket): Assignment {
+    // A polling client sees the current assignment only. Do not carry a previous attempt's question into it.
+    if (ticket.attention && this.options.privateSource?.(ticket.mandate.actor.source)) {
+      this.replies.withdrawAttention(ticket.attention.id)
+      delete ticket.attention
+    }
     const assignment: Assignment = { id: key('assignment', ticket.id, String(ticket.assignments.length)), state: 'pending', createdAt: this.now() }
     ticket.assignments.push(assignment)
     delete ticket.delivery
@@ -415,6 +420,12 @@ export class Tickets extends EnginePart {
   }
   /** Subscribe a ticket to a Thread; later Triggers on it reach the ticket as Inputs, as the ticket's own once it was for context. */
   private subscribe(ticketId: string, ref: ThreadRef): void {
+    if (this.options.privateSource?.(ref.source)) {
+      const origin = this.source(this.require(ticketId))
+      if (origin?.source !== ref.source || !origin.threads.some(item => threadKey(item) === threadKey(ref))) {
+        throw new UserError('notReached')
+      }
+    }
     const thread = this.thread(ref)
     if (!thread.subscriptions.includes(ticketId)) { thread.subscriptions.push(ticketId); this.emit('thread.subscribed', { threadKey: thread.key, ticketId }) }
     if (thread.context?.includes(ticketId)) thread.context = thread.context.filter(id => id !== ticketId)

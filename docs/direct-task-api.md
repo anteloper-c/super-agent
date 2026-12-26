@@ -10,6 +10,10 @@ Use this API for a deliberate “Dispatch” action in a trusted desktop client.
 
 The token holder can dispatch work and read all direct tasks in this state directory, including earlier tasks after token rotation. There is no per-vault separation. Existing management routes, panel views and local state remain in the host's trust boundary. The extra token check applies only to the two task routes. Keep the host on loopback with no port forwarding. Send only text intended for the model and local history. Treat reports as untrusted content.
 
+The only valid grant is a single entry containing exactly `{"id":"local"}`. Case, whitespace, aliases, duplicate entries, extra identities and admission rules are rejected. An incompatible stored direct policy grants no access. Repair it in the panel. The other Sources retain their own identity and admission rules.
+
+Only the originating ticket's worker can subscribe to or read its direct thread and request through the orchestration tools. This also applies to old subscriptions. The main Session and operator still have access. This check cannot erase text previously delivered to a Session or isolate processes with access to the same filesystem, shell or management server. Use a separate host and state directory for mutually untrusted clients.
+
 ## Submit and poll
 
 Use a native HTTP client targeting the configured `127.0.0.1` port. Do not follow redirects or pass the token through a proxy. Both requests require `X-Orchestrator-Request: 1` and `Authorization: Bearer <token>`. Host must match the listener's port on `127.0.0.1` or `localhost`. A native request can omit Origin. A supplied Origin must match `http://<Host>`, so a renderer request from `app://obsidian.md` is refused. No CORS exception or query parameters are supported.
@@ -52,7 +56,11 @@ Example **200** snapshot with fictional IDs and timestamps
 }
 ```
 
-Poll every few seconds and back off on temporary errors. Render the current assignment's `report.summary` when available. The report is null before its first report, including after an operator retry. `question` and `prNumber` are nullable. The assignment state is `pending`, `running` or `ended`. The ticket state follows the same classification as the panel.
+Poll every few seconds and back off on temporary errors. Replace the displayed snapshot on each successful read. When `assignment.id` changes, discard the previous attempt's report and question. The report is null before the new assignment first reports. A retry starts a new assignment on the same ticket. `question` and `prNumber` are nullable.
+
+Render `report.summary` as untrusted text. For `failed` and `waiting`, the API returns the recorded report state and time with a null summary because the stored text can include internal diagnostics or previous output. Operator stop reasons also stay internal. The remaining summaries and questions are worker-authored and may include sensitive content. The API does not inspect their meaning. Use the trusted host for diagnosis.
+
+The assignment state is `pending`, `running` or `ended`. The ticket state follows the panel's classification.
 
 | State | Client behavior |
 | --- | --- |
@@ -60,11 +68,23 @@ Poll every few seconds and back off on temporary errors. Render the current assi
 | `working`, `idle` | Show the latest report and keep polling. These are stored stages, not a live process probe. |
 | `person/answer`, `person/blocked`, `person/failed`, `person/delivery` | Surface the question or issue to the operator. Reposting cannot retry execution. |
 | `person/review` | A ready report can still await PR review or closure. |
-| `completed`, `merged`, `closed`, `dropped`, `stopped` | Show the recorded `ended.outcome` and stop polling. A closed PR may be unmerged. |
+| `completed`, `merged`, `closed`, `dropped` | Show the recorded outcome and stop frequent polling. A closed PR may be unmerged. Refresh on reopening the note or periodically if follow-ups matter. |
+| `stopped` | A person withdrew authorization. Stop polling. This ticket cannot resume. |
+
+An executor-ended ticket can resume if a human message reaches a subscribed work thread, for example a linked PR, or the operator routes a follow-up to it. Context-only subscriptions do not resume work. A pause defers resumption and the mandate must still pass policy checks. On resumption `taskId` stays the same, `ended` becomes null and a new assignment starts. A duplicate POST only reads the current snapshot. It never resumes a ticket. A host restart can also replace an interrupted assignment without changing the ticket ID.
 
 Errors use `{"error":"..."}`. Expect 400 for invalid input or size, 401 for missing or invalid bearer credentials, 403 for origin, Source or policy refusal, 404 for a disabled API or unknown/non-direct ticket, 415 for missing or wrong JSON content type, and 503 during incomplete setup for new work or shutdown. Retry transient 5xx responses with the same ID. Investigate persistent failures in the host.
 
 ## Durability and limits
+
+The host reads at most eight authenticated POST bodies at once. Further POSTs get **429** with `busy` and may retry with backoff. GET does not consume these slots. After identifying a request, the host checks the following admission limits only for **new** tasks in the same SQLite database.
+
+| Limit | HTTP 429 error | Recovery |
+| --- | --- | --- |
+| 16 open direct tickets with a pending assignment or 64 open direct tickets in total | `queue_full` | Wait for work to advance. Check paused, blocked or failed tickets with the operator. |
+| 4,096 retained direct requests or 16 MiB of serialized UTF-8 direct Trigger records including metadata | `retention_limit` | Stop automatic retries. Have the operator review retained state and capacity. |
+
+These counts include pre-upgrade requests and survive restarts. At capacity, GET and matching replays still work, and conflicting requests still return 409. No automatic eviction occurs. Finished requests count toward retention. The limits govern new API admissions only. They do not cap operator retries, resumed work, other Sources, transcript or workspace growth, or total disk usage. Monitor storage separately. Replacing the database starts a new deduplication history.
 
 The server derives a dedicated Trigger and Thread from the local identity and request ID. One SQLite transaction runs Engine intake and the explicit policy gate, records an accept Decision and Ticket, and enqueues the existing executor's launch effect. This bypasses the main Session's discretionary routing step. Never submit unattended note changes. The client cannot set the actor, channel, repository, worktree or execution options.
 

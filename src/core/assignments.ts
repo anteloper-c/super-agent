@@ -112,8 +112,10 @@ export class Assignments extends EnginePart {
     if (assignment.state === 'ended') throw new UserError('assignmentEnded')
     const at = this.now()
     const previous = ticket.attention
+    // An older host could persist a retry with the prior assignment's question still on the ticket.
+    const current = !assignment.report && this.options.privateSource?.(ticket.mandate.actor.source) ? undefined : previous
     const ask = (question: string) => ({ id: key('attention', ticketId, question, at), question, ...(report.askedBy ? { triggerId: report.askedBy } : {}) })
-    const asked = report.question && report.question !== previous?.question ? ask(report.question) : previous
+    const asked = report.question && report.question !== current?.question ? ask(report.question) : current
     const attention = report.question === null || report.state === 'ready' ? undefined : asked
     if (attention) ticket.attention = attention
     else delete ticket.attention

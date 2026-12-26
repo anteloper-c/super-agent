@@ -242,7 +242,7 @@ async function taskRequest(runtime: HttpHost, req: IncomingMessage, res: ServerR
     const suffix = url.pathname.slice(TASKS.length)
     if (req.method === 'POST' && !suffix) {
       if (req.headers['content-type']?.split(';')[0]?.trim().toLowerCase() !== 'application/json') throw new DirectError(415, 'json_required')
-      const task = direct.submit(await readBody(req))
+      const task = await direct.submit(() => readBody(req))
       json(res, task.reused ? 200 : 201, task)
     } else if (req.method === 'GET' && suffix) {
       json(res, 200, direct.get(suffix.slice(1)))

@@ -9,6 +9,8 @@ export interface EngineOptions {
   policy: () => Policy
   /** Decides whether a Source listens to a trigger; one it does not listen to is stored with a `filtered` disposition. */
   scope: SourceScope
+  /** A private Source's threads belong exclusively to the ticket that originated there. */
+  privateSource?: (source: string) => boolean
   assessor: Assessor
   executor: Executor
   outbox: Outbox
