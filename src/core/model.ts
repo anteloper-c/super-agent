@@ -289,6 +289,8 @@ export interface Ticket {
   inputs: TicketInput[]
   /** Inputs not yet handed to a running assignment. */
   undelivered: string[]
+  /** Legacy private inputs refused before delivery. Keep only an audit reference, never the message or note. */
+  rejectedInputs?: { id: string; at: string; reason: 'foreignPrivateTrigger' }[]
   /**
    * Threads a Source made the ticket follow, such as its pull requests': a `ready` report ends the ticket only once
    * `followsDone` holds; the close that makes it hold ends the ticket with that outcome unless its work has not finished (see

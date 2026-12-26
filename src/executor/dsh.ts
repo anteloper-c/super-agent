@@ -61,7 +61,7 @@ export interface ExecutorHost {
   readonly context: Context
   /** Where the Executor reports what happened to Assignments and Inputs. */
   readonly engine: Pick<EngineForExecutor, 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'turnEnded' | 'deliveryFailed' | 'report'
-    | 'assignmentInterrupted'>
+    | 'assignmentInterrupted' | 'rejectForeignInput'>
   readonly store: Pick<Store, 'tickets' | 'triggers' | 'set' | 'settings' | 'atomic' | 'afterCommit'>
   /** Durable effect queue through which launches and input deliveries run. */
   readonly effects: Pick<Effects, 'enqueue' | 'handle'>
@@ -300,6 +300,13 @@ export class DshExecutor implements Executor {
         const assignment = ticket && liveTicket(ticket) ? runningAssignment(ticket) : undefined
         const inputId = ticket?.undelivered[0]
         if (!ticket || !assignment || inputId === undefined) return
+        const input = ticket.inputs.find(item => item.id === inputId)
+        const trigger = input?.kind === 'trigger' ? this.host.store.triggers.get(input.triggerId) : undefined
+        // An obsolete cross-ticket attachment can never become deliverable by waking or retrying the worker.
+        if (trigger && !visibleToWorker(ticket, trigger)) {
+          if (!this.host.engine.rejectForeignInput(ticketId, assignment.id, inputId)) throw new Later('Delivery head changed')
+          continue
+        }
         // Waking an idle worker reserves a slot (including the extra slot reserved for human follow-ups).
         const sessionId = workerSessionId(ticketId)
         if (!woken && !this.running(ticket)) {
@@ -308,13 +315,12 @@ export class DshExecutor implements Executor {
           this.slots.reserve(ticketId, person ? 'person' : 'wake')
           woken = true
         }
-        const input = ticket.inputs.find(item => item.id === inputId)
         try {
           // Recreate the worker session if it was externally deleted.
           if (!this.host.context.agents.get(sessionId as SessionId)) {
             await this.host.sessions.ensure(sessionId, ticket.execution?.directory ?? '', ticket.title, 'worker')
           }
-          if (input) await this.deliverInput(ticket, assignment, input)
+          if (input) await this.deliverInput(ticket, assignment, input, trigger)
         } catch (error) {
           if (this.host.closing() || error instanceof Later) throw error
           const current = this.host.store.tickets.get(ticketId)
@@ -326,7 +332,7 @@ export class DshExecutor implements Executor {
       }
     } finally { if (woken) this.slots.free(ticketId) }
   }
-  private async deliverInput(ticket: Ticket, assignment: Assignment, input: TicketInput): Promise<void> {
+  private async deliverInput(ticket: Ticket, assignment: Assignment, input: TicketInput, source?: Trigger): Promise<void> {
     // Re-check right before session delivery because the ticket may have ended while awaiting `sourceLink`.
     const live = () => {
       const current = this.host.store.tickets.get(ticket.id)
@@ -335,16 +341,14 @@ export class DshExecutor implements Executor {
       if (this.stopping.has(ticket.id)) throw new Later('The worker\'s background work is stopping')
     }
     live()
-    const trigger = input.kind === 'trigger' ? await this.triggerCard(ticket, input.triggerId, input.note) : undefined
+    const trigger = input.kind === 'trigger' && source ? await this.triggerCard(ticket, source, input.note) : undefined
     const message = inputMessage(input, trigger)
     if (message === undefined) return
     const text = message.length > ASSIGNMENT_CHARS ? JSON.stringify(capped(message, ASSIGNMENT_CHARS, inputResource(ticket.id, input.id))) : message
     await this.host.sessions.prompt(workerSessionId(ticket.id), input.id, text, 'steer', live)
   }
   /** Formats a trigger on `ticket` for the worker, including a preview of the replied-to message when the worker has not yet seen it. */
-  private async triggerCard(ticket: Ticket, triggerId: string, note?: string): Promise<object | undefined> {
-    const trigger = this.host.store.triggers.get(triggerId)
-    if (!trigger) return undefined
+  private async triggerCard(ticket: Ticket, trigger: Trigger, note?: string): Promise<object> {
     if (!visibleToWorker(ticket, trigger)) throw new Error('Trigger does not belong to this worker')
     const parent = this.host.repliedTo(trigger)
     const seen = parent && (!visibleToWorker(ticket, parent) || parent.id === ticket.origin.triggerId
@@ -457,7 +461,7 @@ export class DshExecutor implements Executor {
     const retried = ticket.assignments.at(-2)?.endedReason === 'retried' ? { note: RETRIED } : {}
     const assignmentText = ticket.execution?.assignment ?? ''
     const { text: brief, chars, read } = capped(assignmentText, ASSIGNMENT_CHARS, `ticket/${ticket.id}/assignment`)
-    const card = told || !source ? undefined : await this.triggerCard(ticket, source.id)
+    const card = told || !source ? undefined : await this.triggerCard(ticket, source)
     if (!current()) return
     const batch = told ? [] : batchOf(this.host, ticket).map(batchLine)
     const text = told ? JSON.stringify({ ticket_id: ticket.id, assignment: ticket.assignments.length, ...retried })

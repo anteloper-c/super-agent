@@ -56,6 +56,29 @@ export class Assignments extends EnginePart {
     delete ticket.delivery
     this.repo.tickets.save(ticket)
   }
+  /** Retire only a confirmed foreign private head. It must not count as read, delivered, or new human work. */
+  rejectForeignInput(ticketId: string, assignmentId: string, inputId: string): boolean {
+    const ticket = this.running(ticketId, assignmentId)
+    if (!ticket || ticket.undelivered[0] !== inputId) return false
+    const input = ticket.inputs.find(item => item.id === inputId)
+    const trigger = input?.kind === 'trigger' && this.repo.triggers.get(input.triggerId)
+    if (!trigger || !this.options.privateSource?.(trigger.source)
+      || (ticket.mandate.actor.source === trigger.source && ticket.origin.triggerId === trigger.id)) return false
+    ticket.undelivered.shift()
+    ticket.inputs = ticket.inputs.filter(item => item.id !== inputId)
+    ticket.updatedAt = this.now()
+    ticket.rejectedInputs = [...ticket.rejectedInputs ?? [], { id: inputId, at: ticket.updatedAt, reason: 'foreignPrivateTrigger' }]
+    delete ticket.delivery
+    this.repo.tickets.save(ticket)
+    // Release only this obsolete attachment, without handing the private request back to Eval.
+    const disposition = this.repo.triggers.disposition(trigger.id)
+    if (disposition?.fanout.includes(ticketId)) {
+      disposition.fanout = disposition.fanout.filter(id => id !== ticketId)
+      if (disposition.context) disposition.context = disposition.context.filter(id => id !== ticketId)
+      this.repo.triggers.saveDisposition(trigger.id, disposition)
+    }
+    return true
+  }
   /** Records when the worker's Session of an open ticket took `inputIds` into a step, from which its model reads them. */
   read(ticketId: string, inputIds: string[]): void {
     const ticket = this.require(ticketId)

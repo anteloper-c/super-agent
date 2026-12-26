@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { afterEach, expect, it, vi } from 'vitest'
 import { KV } from '../src/kv.ts'
-import { issueTrigger } from '../src/sources/github-trigger.ts'
+import { commentTrigger, issueTrigger } from '../src/sources/github-trigger.ts'
 import { startRuntime, type Host } from './fixtures/host.ts'
 
 const token = 'fictional-client-for-isolated-tests-only'
@@ -198,6 +198,113 @@ it('keeps direct requests private across worker subscriptions and legacy links',
   for (const resource of [`thread/${thread}`, `trigger/${id}`, `event/${id}`, `ticket/${other}/input/old`]) {
     await expect(read(other, resource)).rejects.toThrow()
   }
+})
+
+/** Simulate an attachment queued by a host predating private thread ownership, with a prior delivery failure. */
+async function legacyHead() {
+  const h = await start()
+  const user = { login: 'alice', type: 'User' }
+  const issue = issueTrigger({ number: 33, title: 'Widget', body: '@agent-bot check label', user,
+    created_at: new Date().toISOString(), html_url: 'https://example.invalid/issues/33' }, 'agent-bot')
+  const { ticket, sessionId } = await h.acceptedTicket(issue)
+  const owner = String((await h.post()).body.taskId)
+  await h.runtime.idle()
+  const { store, engine } = h.runtime
+  const id = ticket.id, triggerId = store.tickets.get(owner)!.origin.triggerId
+  const current = () => h.runtime.store.tickets.get(id)!
+  const comment = (n: number) => commentTrigger({ id: n, user, body: `@agent-bot follow-up ${n}` },
+    { number: 33, isPr: false }, 'conversation', 'agent-bot')
+  const messages = () => h.deliveries.mock.calls.flatMap(([call]) => call.sessionId === sessionId ? [call.text] : [])
+  engine.report(id, { state: 'waiting', summary: 'Idle' })
+  await h.runtime.settings.pause(true, 'panel')
+  const thread = store.threads.get(`direct:${triggerId}`)!
+  const disposition = store.triggers.disposition(triggerId)!
+  const at = new Date().toISOString()
+  store.threads.save({ ...thread, subscriptions: [owner, id] })
+  store.triggers.saveDisposition(triggerId, { ...disposition, fanout: [id] })
+  store.tickets.save({ ...current(), inputs: [{ id: 'old', kind: 'trigger', triggerId, at, human: true, note: 'private note' }],
+    undelivered: ['old'], delivery: { error: 'previous refusal', at } })
+  h.deliveries.mockClear()
+  return { h, id, owner, triggerId, sessionId, current, comment, messages }
+}
+
+it('rejects a foreign direct head on restart without delivering it or stalling subsequent Issue comments', async () => {
+  const { h, id, owner, triggerId, sessionId, current, comment, messages } = await legacyHead()
+  const one = comment(1), two = comment(2)
+  h.runtime.receive(one)
+  h.runtime.receive(two)
+  await h.runtime.idle()
+  expect(current().undelivered).toHaveLength(3)
+  await h.restart()
+  await h.runtime.settings.pause(false, 'panel')
+  await h.runtime.idle()
+  expect(current().undelivered).toEqual([])
+  expect(current().delivery).toBeUndefined()
+  expect(h.runtime.effects.pending('delivery', id)).toBe(false)
+  expect(messages()).toEqual([expect.stringContaining(one.text), expect.stringContaining(two.text)])
+  expect(messages().join('')).not.toContain(request.text)
+  expect(messages().join('')).not.toContain('private note')
+  expect(current().inputs.some(item => item.id === 'old')).toBe(false)
+  expect(current().rejectedInputs).toEqual([{ id: 'old', at: expect.any(String), reason: 'foreignPrivateTrigger' }])
+  expect(h.runtime.store.triggers.disposition(triggerId)?.fanout).not.toContain(id)
+  for (const resource of [`thread/direct:${triggerId}`, `trigger/${triggerId}`, `ticket/${id}/input/old`]) {
+    await expect(h.runTool(sessionId, 'orchestrator_read', { resource })).rejects.toThrow()
+  }
+  expect((await h.post()).body).toMatchObject({ taskId: owner, reused: true })
+  h.step(sessionId)
+  await h.runtime.idle()
+  await h.restart()
+  await h.runtime.idle()
+  expect(current().undelivered).toEqual([])
+  expect(messages().filter(text => text.includes('follow-up'))).toHaveLength(2)
+  expect(messages().join('')).not.toContain(request.text)
+})
+
+it('retires a lone foreign input after operator retry without reporting a successful delivery', async () => {
+  const { h, id, current, comment, messages } = await legacyHead()
+  h.runtime.engine.retryTicket(id)
+  await h.runtime.settings.pause(false, 'panel')
+  await h.runtime.idle()
+  expect(current().undelivered).toEqual([])
+  expect(current().delivery).toBeUndefined()
+  expect(current().assignments.at(-1)?.deliveredAt).toBeUndefined()
+  expect(current().rejectedInputs).toHaveLength(1)
+  expect(h.runtime.effects.pending('delivery', id)).toBe(false)
+  expect(messages().join('')).not.toContain(request.text)
+  const next = comment(3)
+  h.runtime.receive(next)
+  await h.runtime.idle()
+  expect(messages().filter(text => text.includes(next.text))).toHaveLength(1)
+})
+
+it('guards rejection by assignment and head, rolls it back atomically and still retries ordinary delivery failures', async () => {
+  const { h, id, triggerId, sessionId, current, comment, messages } = await legacyHead()
+  const { store, engine, settings } = h.runtime
+  const next = comment(4)
+  h.runtime.receive(next)
+  const before = current(), assignment = before.assignments.at(-1)!.id
+  const disposition = store.triggers.disposition(triggerId)
+  expect(engine.rejectForeignInput(id, 'stale', 'old')).toBe(false)
+  expect(engine.rejectForeignInput(id, assignment, before.undelivered[1]!)).toBe(false)
+  expect(() => store.atomic(() => {
+    expect(engine.rejectForeignInput(id, assignment, 'old')).toBe(true)
+    throw new Error('fixture rollback')
+  })).toThrow('fixture rollback')
+  expect(current()).toEqual(before)
+  expect(store.triggers.disposition(triggerId)).toEqual(disposition)
+
+  h.agents.get(sessionId)!.steer.mockImplementationOnce(() => { throw new Error('temporary fixture failure') })
+  await settings.pause(false, 'panel')
+  await h.runtime.idle()
+  expect(current().delivery?.error).toContain('temporary fixture failure')
+  expect(current().undelivered).toEqual(before.undelivered.slice(1))
+  expect(engine.rejectForeignInput(id, assignment, current().undelivered[0]!)).toBe(false)
+  expect(h.runtime.effects.pending('delivery', id)).toBe(true)
+  store.db.prepare("UPDATE effect SET due = 0 WHERE kind = 'delivery' AND key = ?").run(id)
+  await h.runtime.effects.idle('delivery')
+  expect(messages()).toEqual([expect.stringContaining(next.text)])
+  expect(current().delivery).toBeUndefined()
+  expect(current().rejectedInputs).toHaveLength(1)
 })
 
 it('does not publish executor diagnostics through either a poll or a replay', async () => {
