@@ -1,10 +1,11 @@
-/** Loopback-only management HTTP routes with same-origin enforcement for the web panel. */
+/** Loopback-only routes for the management panel and authenticated local task clients. */
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { z } from 'zod'
 import { THREAD_FILTERS, TICKET_FILTERS, type Api, type ApiResponse, type RouteParams } from './api.ts'
 import { sourceSkills } from './context.ts'
+import { DirectError, type DirectTasks } from './direct-tasks.ts'
 import type { ModelCatalog } from '@deepseek-ai/dsh-api-session-controller/types'
 import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, builtInParts, defaultPrompts, savePrompts, type Prompts }
   from './prompts.ts'
@@ -29,6 +30,7 @@ import { decisionList, search, threadDetail, threadList } from './views/threads.
 import { executorLoad, ticketDetail, ticketList } from './views/tickets.ts'
 
 export interface HttpHost {
+  readonly direct?: DirectTasks | undefined
   readonly store: Store
   /** Feishu message links resolved since startup, used by search to match AppLink URLs. */
   readonly sourceLinks: Pick<TextCache, 'entries'>
@@ -228,6 +230,29 @@ function match(table: Routes, method: string, segments: string[]) {
   }
   return undefined
 }
+const TASKS = '/orchestrator/api/tasks'
+/** Additional bearer boundary for native clients. Never serialize arbitrary host errors or validation input. */
+async function taskRequest(runtime: HttpHost, req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
+  try {
+    const direct = runtime.direct
+    if (!direct) throw new DirectError(404, 'disabled')
+    if (!direct.authenticated(req.headers.authorization)) throw new DirectError(401, 'unauthorized')
+    if (url.search) throw new DirectError(400, 'unexpected_query')
+    await runtime.ready
+    const suffix = url.pathname.slice(TASKS.length)
+    if (req.method === 'POST' && !suffix) {
+      if (req.headers['content-type']?.split(';')[0]?.trim().toLowerCase() !== 'application/json') throw new DirectError(415, 'json_required')
+      const task = direct.submit(await readBody(req))
+      json(res, task.reused ? 200 : 201, task)
+    } else if (req.method === 'GET' && suffix) {
+      json(res, 200, direct.get(suffix.slice(1)))
+    } else throw new DirectError(404, 'unknown_operation')
+  } catch (error) {
+    if (error instanceof DirectError) json(res, error.status, { error: error.message })
+    else if (error instanceof RouteError) json(res, 400, { error: 'invalid_body' })
+    else json(res, 500, { error: 'internal_error' })
+  }
+}
 export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
   if (ctx.webServer.host !== '127.0.0.1') throw new Error('Orchestrator management requires a loopback Web server')
   const table = routes(runtime)
@@ -236,6 +261,9 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
       const url = new URL(req.url ?? '/', 'http://localhost')
       if (!url.pathname.startsWith('/orchestrator/api/')) { res.writeHead(404); res.end(); return }
       if (!sameOrigin(req, ctx.webServer.port)) { json(res, 403, { error: 'Same-origin management request required' }); return }
+      if (url.pathname === TASKS || url.pathname.startsWith(`${TASKS}/`)) {
+        return taskRequest(runtime, req, res, url)
+      }
       try {
         await runtime.ready
         const route = match(table, req.method ?? 'GET', url.pathname.slice('/orchestrator/api/'.length).split('/'))

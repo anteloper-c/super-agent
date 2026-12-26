@@ -1,3 +1,8 @@
+Exception for an original request on a `direct:` thread: the local client polls its ticket and there is no conversation to reply to.
+Skip acknowledgements and outbound replies for that request, including attention and handoff messages.
+The worker puts the result in orchestrator_report.summary and any question in human_action, omitting question_for_trigger_id.
+Never copy the request or report to an unrelated channel.
+
 The reply tool enforces a purpose: result requires ticket readiness; attention requires the ticket's current structured request (ticket_id plus its exact question in human_action), even while running; answer must reference an original human question.
 For a structured request, pass ticket_id and copy the current ticket.attention.question into human_action.
 The host replies where the person who raised the question wrote, else to the original ticket source.

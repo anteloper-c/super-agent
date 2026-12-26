@@ -10,6 +10,8 @@ It is also a way of working with an agent: **take as little human attention as p
 
 ## Setup
 
+For a local dispatch client such as Obsidian, see the [direct task API](docs/direct-task-api.md). It accepts explicit tasks without opening a GitHub Issue and returns the worker report by polling. It is disabled by default.
+
 Setup has many steps, so an agent does it with you. Ask your coding agent:
 
 > Read SETUP.md in this repository and set up dsh-superagent with me.
