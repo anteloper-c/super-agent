@@ -243,6 +243,39 @@ export class Tickets extends EnginePart {
     if (running) this.options.executor.deliver(ticket, running)
     else if (latest?.state === 'pending' && !waitsForPerson(ticket)) this.options.executor.start(ticket, latest)
   }
+  /** Detach a private input without delivering it or handing it back to Eval. The caller owns the transaction. */
+  rejectForeignInput(ticket: Ticket, inputId: string): boolean {
+    const input = ticket.inputs.find(item => item.id === inputId)
+    if (input?.kind !== 'trigger' && input?.kind !== 'resumed') return false
+    const trigger = this.repo.triggers.get(input.triggerId)
+    if (!trigger || !this.foreignPrivate(ticket, trigger)) return false
+    const other = (id: string) => id !== ticket.id
+    // Only remove this ticket from the private thread. Do not emit a notice claiming a worker read it.
+    for (const ref of trigger.threads) {
+      if (ref.source !== trigger.source) continue
+      const key = threadKey(ref)
+      const thread = this.repo.threads.get(key)
+      if (thread) {
+        thread.subscriptions = thread.subscriptions.filter(other)
+        if (thread.context) thread.context = thread.context.filter(other)
+        this.repo.threads.save(thread)
+      }
+      if (ticket.follows) ticket.follows = ticket.follows.filter(item => item.thread !== key)
+    }
+    if (ticket.undelivered[0] === inputId) delete ticket.delivery
+    ticket.undelivered = ticket.undelivered.filter(id => id !== inputId)
+    ticket.inputs = ticket.inputs.filter(item => item.id !== inputId)
+    ticket.updatedAt = this.now()
+    ticket.rejectedInputs = [...ticket.rejectedInputs ?? [], { id: inputId, at: ticket.updatedAt, reason: 'foreignPrivateTrigger' }]
+    this.repo.tickets.save(ticket)
+    const disposition = this.repo.triggers.disposition(trigger.id)
+    if (disposition) {
+      disposition.fanout = disposition.fanout.filter(other)
+      if (disposition.context) disposition.context = disposition.context.filter(other)
+      this.repo.triggers.saveDisposition(trigger.id, disposition)
+    }
+    return true
+  }
   /**
    * Resume an ended ticket under its unchanged Mandate when a person's message on one of its Threads waits for it: no Eval
    * and no Decision, since nothing new is authorized. One whose Mandate the current Policy no longer holds stays ended and
@@ -254,10 +287,16 @@ export class Tickets extends EnginePart {
     if (!ticket || liveTicket(ticket) || ticket.ended?.by === 'human' || !ticket.undelivered.length) return
     const policy = this.policy()
     if (policy.paused) return
+    // A private attachment left by an older host cannot authorize a launch or its resumed marker.
+    for (const id of ticket.undelivered) this.rejectForeignInput(ticket, id)
+    if (!ticket.undelivered.length) return
     if (!policy.revalidate(ticket.mandate)) { this.refuse(ticket); return }
     // Only a human's message resumes an ended ticket; bot/CI triggers wait alongside inputs from before the ticket ended.
     const first = ticket.undelivered.map(id => ticket.inputs.find(input => input.id === id)).find(input => input?.kind === 'trigger' && input.human)
     if (first?.kind !== 'trigger') return
+    // A cached human flag alone is not authorization. Leave an unresolved input for the next pass.
+    const source = this.repo.triggers.get(first.triggerId)
+    if (!source?.human || this.foreignPrivate(ticket, source)) return
     const at = this.now()
     delete ticket.ended; ticket.updatedAt = at
     const assignment = this.newAssignment(ticket)

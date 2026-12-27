@@ -42,6 +42,7 @@ export abstract class EnginePart {
    * @returns whether it was queued.
    */
   protected handBack(ticketId: string, trigger: Trigger, reason: string): boolean {
+    if (this.foreignPrivate(this.require(ticketId), trigger)) throw new UserError('notReached')
     const decided = this.owners(trigger).includes(ticketId)
     const disposition = this.repo.triggers.disposition(trigger.id) ?? { fanout: [], at: this.now() }
     const handbacks = [...disposition.handbacks ?? [], { ticketId, reason, at: this.now() }]
@@ -76,7 +77,12 @@ export abstract class EnginePart {
     return thread.subscriptions.flatMap(id => { const ticket = this.repo.tickets.get(id); return ticket ? [ticket] : [] })
   }
   protected source(ticket: Ticket): Trigger | undefined { return this.repo.triggers.get(ticket.origin.triggerId) }
+  /** Legacy subscriptions and attachments never grant authority over another ticket's private request. */
+  protected foreignPrivate(ticket: Ticket, trigger: Trigger): boolean {
+    return !!this.options.privateSource?.(trigger.source)
+      && (ticket.mandate.actor.source !== trigger.source || ticket.origin.triggerId !== trigger.id)
+  }
   protected reaches(ticket: Ticket, trigger: Trigger, context = true): boolean {
-    return reached(ticket, trigger, k => this.repo.threads.get(k), context)
+    return !this.foreignPrivate(ticket, trigger) && reached(ticket, trigger, k => this.repo.threads.get(k), context)
   }
 }

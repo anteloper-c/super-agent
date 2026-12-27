@@ -300,27 +300,31 @@ export class DshExecutor implements Executor {
         const assignment = ticket && liveTicket(ticket) ? runningAssignment(ticket) : undefined
         const inputId = ticket?.undelivered[0]
         if (!ticket || !assignment || inputId === undefined) return
-        const input = ticket.inputs.find(item => item.id === inputId)
-        const trigger = input?.kind === 'trigger' ? this.host.store.triggers.get(input.triggerId) : undefined
-        // An obsolete cross-ticket attachment can never become deliverable by waking or retrying the worker.
-        if (trigger && !visibleToWorker(ticket, trigger)) {
-          if (!this.host.engine.rejectForeignInput(ticketId, assignment.id, inputId)) throw new Later('Delivery head changed')
-          continue
-        }
-        // Waking an idle worker reserves a slot (including the extra slot reserved for human follow-ups).
-        const sessionId = workerSessionId(ticketId)
-        if (!woken && !this.running(ticket)) {
-          // A person's message wakes its worker ahead of new launches, in the slot kept for it.
-          const person = ticket.undelivered.some(id => fromPerson(ticket.inputs.find(item => item.id === id)))
-          this.slots.reserve(ticketId, person ? 'person' : 'wake')
-          woken = true
-        }
         try {
+          const input = ticket.inputs.find(item => item.id === inputId)
+          if (!input) throw new Error('Missing queued input')
+          // Lookup and rejection are part of delivery. Never send a fallback ID before checking ownership.
+          const linked = input.kind === 'trigger' || input.kind === 'resumed'
+          const trigger = linked ? this.host.store.triggers.get(input.triggerId) : undefined
+          if (linked && !trigger) throw new Error('Missing input trigger')
+          if (trigger && !visibleToWorker(ticket, trigger)) {
+            if (!this.host.engine.rejectForeignInput(ticketId, assignment.id, inputId)) throw new Later('Delivery head changed')
+            continue
+          }
+          // Waking an idle worker reserves a slot (including the extra slot reserved for human follow-ups).
+          const sessionId = workerSessionId(ticketId)
+          if (!woken && !this.running(ticket)) {
+            // A person's message wakes its worker ahead of new launches, in the slot kept for it.
+            const person = ticket.undelivered.some(id => fromPerson(ticket.inputs.find(item => item.id === id)))
+            this.slots.reserve(ticketId, person ? 'person' : 'wake')
+            woken = true
+          }
           // Recreate the worker session if it was externally deleted.
           if (!this.host.context.agents.get(sessionId as SessionId)) {
             await this.host.sessions.ensure(sessionId, ticket.execution?.directory ?? '', ticket.title, 'worker')
           }
-          if (input) await this.deliverInput(ticket, assignment, input, trigger)
+          await this.deliverInput(ticket, assignment, input, trigger)
+          this.host.engine.inputsDelivered(ticketId, assignment.id, [inputId])
         } catch (error) {
           if (this.host.closing() || error instanceof Later) throw error
           const current = this.host.store.tickets.get(ticketId)
@@ -328,7 +332,6 @@ export class DshExecutor implements Executor {
           this.host.engine.deliveryFailed(ticketId, assignment.id, String(error))
           throw error
         }
-        this.host.engine.inputsDelivered(ticketId, assignment.id, [inputId])
       }
     } finally { if (woken) this.slots.free(ticketId) }
   }
@@ -343,7 +346,7 @@ export class DshExecutor implements Executor {
     live()
     const trigger = input.kind === 'trigger' && source ? await this.triggerCard(ticket, source, input.note) : undefined
     const message = inputMessage(input, trigger)
-    if (message === undefined) return
+    if (message === undefined) throw new Error('Queued input has no deliverable message')
     const text = message.length > ASSIGNMENT_CHARS ? JSON.stringify(capped(message, ASSIGNMENT_CHARS, inputResource(ticket.id, input.id))) : message
     await this.host.sessions.prompt(workerSessionId(ticket.id), input.id, text, 'steer', live)
   }

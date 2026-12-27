@@ -201,7 +201,7 @@ it('keeps direct requests private across worker subscriptions and legacy links',
 })
 
 /** Simulate an attachment queued by a host predating private thread ownership, with a prior delivery failure. */
-async function legacyHead() {
+async function legacyHead(completed = false) {
   const h = await start()
   const user = { login: 'alice', type: 'User' }
   const issue = issueTrigger({ number: 33, title: 'Widget', body: '@agent-bot check label', user,
@@ -215,7 +215,7 @@ async function legacyHead() {
   const comment = (n: number) => commentTrigger({ id: n, user, body: `@agent-bot follow-up ${n}` },
     { number: 33, isPr: false }, 'conversation', 'agent-bot')
   const messages = () => h.deliveries.mock.calls.flatMap(([call]) => call.sessionId === sessionId ? [call.text] : [])
-  engine.report(id, { state: 'waiting', summary: 'Idle' })
+  engine.report(id, { state: completed ? 'ready' : 'waiting', summary: 'Fixture' })
   await h.runtime.settings.pause(true, 'panel')
   const thread = store.threads.get(`direct:${triggerId}`)!
   const disposition = store.triggers.disposition(triggerId)!
@@ -223,7 +223,7 @@ async function legacyHead() {
   store.threads.save({ ...thread, subscriptions: [owner, id] })
   store.triggers.saveDisposition(triggerId, { ...disposition, fanout: [id] })
   store.tickets.save({ ...current(), inputs: [{ id: 'old', kind: 'trigger', triggerId, at, human: true, note: 'private note' }],
-    undelivered: ['old'], delivery: { error: 'previous refusal', at } })
+    undelivered: ['old'], ...completed ? {} : { delivery: { error: 'previous refusal', at } } })
   h.deliveries.mockClear()
   return { h, id, owner, triggerId, sessionId, current, comment, messages }
 }
@@ -305,6 +305,166 @@ it('guards rejection by assignment and head, rolls it back atomically and still 
   expect(messages()).toEqual([expect.stringContaining(next.text)])
   expect(current().delivery).toBeUndefined()
   expect(current().rejectedInputs).toHaveLength(1)
+})
+
+it('keeps a completed ticket ended across restart when only a foreign private input waits', async () => {
+  const { h, id, current, messages } = await legacyHead(true)
+  const before = current()
+  expect(before.ended?.outcome).toBe('completed')
+  await h.restart()
+  await h.runtime.settings.pause(false, 'panel')
+  await h.runtime.idle()
+  expect(current().ended).toEqual(before.ended)
+  expect(current().assignments).toEqual(before.assignments)
+  expect(current().undelivered).toEqual([])
+  expect(current().rejectedInputs).toHaveLength(1)
+  expect(h.runtime.effects.pending('delivery', id)).toBe(false)
+  expect(messages()).toEqual([])
+})
+
+it('defers a wake until it can check the source of a queued human input', async () => {
+  const { h, triggerId, current, messages } = await legacyHead(true)
+  const { store, settings } = h.runtime
+  const before = current()
+  const get = store.triggers.get
+  const missing = vi.spyOn(store.triggers, 'get').mockImplementation(key => key === triggerId ? undefined : get(key))
+  await settings.pause(false, 'panel')
+  await h.runtime.idle()
+  expect(current().ended).toEqual(before.ended)
+  expect(current().undelivered).toEqual(['old'])
+  missing.mockRestore()
+  await h.runtime.pump()
+  await h.runtime.idle()
+  expect(current().ended).toEqual(before.ended)
+  expect(current().rejectedInputs).toHaveLength(1)
+  expect(messages()).toEqual([])
+})
+
+it('resumes only on a legitimate Issue follow-up and preserves its order past foreign inputs', async () => {
+  const { h, id, current, messages, comment } = await legacyHead(true)
+  const one = comment(5), two = comment(6)
+  h.runtime.receive(one)
+  const ticket = current()
+  const old = ticket.inputs[0]!
+  h.runtime.store.tickets.save({ ...ticket, inputs: [...ticket.inputs, { ...old, id: 'old2' }],
+    undelivered: [...ticket.undelivered, 'old2'] })
+  h.runtime.receive(two)
+  await h.runtime.settings.pause(false, 'panel')
+  await h.runtime.idle()
+  expect(current().inputs.filter(input => input.kind === 'resumed')).toMatchObject([{ triggerId: one.id }])
+  expect(current().rejectedInputs?.map(input => input.id)).toEqual(['old', 'old2'])
+  expect(current().undelivered).toEqual([])
+  expect(messages()).toEqual([JSON.stringify({ ticket_id: id, assignment: 2 }), expect.stringContaining('resumed it'),
+    expect.stringContaining(one.text), expect.stringContaining(two.text)])
+  expect(messages().join('')).not.toContain(request.text)
+  expect(h.runtime.effects.pending('delivery', id)).toBe(false)
+})
+
+it('hides stale private identifiers from worker lists even before rejection', async () => {
+  const { h, id, sessionId, triggerId, current } = await legacyHead()
+  const thread = 'direct:' + triggerId
+  h.runtime.store.tickets.save({ ...current(), follows: [{ thread, own: false }] })
+  for (const resource of [`ticket/${id}`, `ticket/${id}/inputs`]) {
+    const view = await h.runTool(sessionId, 'orchestrator_read', { resource })
+    expect(JSON.stringify(view)).not.toContain(triggerId)
+  }
+})
+
+it('removes only the rejected private thread links, preserving the owner and legitimate follows', async () => {
+  const { h, id, owner, sessionId, triggerId, current, comment } = await legacyHead()
+  const { store } = h.runtime
+  const thread = 'direct:' + triggerId
+  store.threads.save({ ...store.threads.get(thread)!, context: [id] })
+  store.tickets.save({ ...current(), follows: [{ thread, own: false }, { thread: 'github:71', own: true }] })
+  h.runtime.receive(comment(7))
+  await h.runtime.settings.pause(false, 'panel')
+  await h.runtime.idle()
+  const view = await h.runTool(sessionId, 'orchestrator_read', { resource: `ticket/${id}` })
+  expect(JSON.stringify(view)).not.toContain(triggerId)
+  expect(current().follows).toEqual([{ thread: 'github:71', own: true }])
+  expect(view.threads).toEqual(expect.arrayContaining([expect.objectContaining({ thread: 'github:71' })]))
+  expect(() => h.runtime.engine.report(id, { state: 'progress', summary: 'Denied', answers: triggerId })).toThrow()
+  expect(store.threads.get(thread)?.subscriptions).toEqual([owner])
+  expect(store.threads.get(thread)?.context ?? []).not.toContain(id)
+  expect(await h.runTool(`worker-${owner}`, 'orchestrator_read', { resource: 'thread/' + thread })).toMatchObject({ thread })
+})
+
+it('denies answer authority from legacy subscriptions or inputs, while allowing the owning worker', async () => {
+  const { h, id, owner, sessionId, triggerId, current } = await legacyHead()
+  const { store } = h.runtime
+  const args = { state: 'progress', summary: 'Fixture answer', reply_to_trigger_id: triggerId }
+  const answer = () => h.runTool(sessionId, 'orchestrator_report', args)
+  const before = current()
+  await expect(answer()).rejects.toThrow()
+  expect(() => h.runtime.engine.handback(id, triggerId, 'Foreign input')).toThrow()
+  store.tickets.save({ ...before, inputs: [], undelivered: [] })
+  await expect(answer()).rejects.toThrow()
+  store.tickets.save(before)
+  const thread = store.threads.get('direct:' + triggerId)!
+  store.threads.save({ ...thread, subscriptions: [owner] })
+  await expect(answer()).rejects.toThrow()
+  expect(current()).toEqual(before)
+  expect(store.triggers.disposition(triggerId)?.acked ?? []).not.toContain(id)
+  await h.runTool('worker-' + owner, 'orchestrator_report', args)
+  expect(store.tickets.get(owner)?.answers).toContain(triggerId)
+})
+
+it.each(['error', 'missing'])('records a temporary trigger read failure (%s) and retries a legitimate Issue input once', async fault => {
+  const { h, id, current, messages, comment } = await legacyHead()
+  const { store, settings, effects } = h.runtime
+  store.tickets.save({ ...current(), inputs: [], undelivered: [], delivery: undefined })
+  const next = comment(8)
+  h.runtime.receive(next)
+  await h.runtime.idle()
+  const get = store.triggers.get
+  let fail = true
+  vi.spyOn(store.triggers, 'get').mockImplementation(key => {
+    if (key === next.id && fail) {
+      fail = false
+      if (fault === 'missing') return undefined
+      throw new Error('fixture read unavailable')
+    }
+    return get(key)
+  })
+  await settings.pause(false, 'panel')
+  await h.runtime.idle()
+  expect(current().delivery?.error).toContain(fault === 'missing' ? 'Missing input trigger' : 'fixture read unavailable')
+  expect(current().undelivered).toHaveLength(1)
+  expect(current().assignments.at(-1)?.deliveredAt).toBeUndefined()
+  expect(messages()).toEqual([])
+  expect(effects.pending('delivery', id)).toBe(true)
+  store.db.prepare("UPDATE effect SET due = 0 WHERE kind = 'delivery' AND key = ?").run(id)
+  await effects.idle('delivery')
+  expect(messages()).toEqual([expect.stringContaining(next.text)])
+  expect(current().delivery).toBeUndefined()
+  expect(current().undelivered).toEqual([])
+})
+
+it('records a temporary rejection write failure, rolls back and retries before the next Issue input', async () => {
+  const { h, id, current, triggerId, messages, comment } = await legacyHead()
+  const { store, settings, effects } = h.runtime
+  const next = comment(9)
+  h.runtime.receive(next)
+  await h.runtime.idle()
+  const save = store.triggers.saveDisposition
+  let fail = true
+  vi.spyOn(store.triggers, 'saveDisposition').mockImplementation((key, value) => {
+    if (key === triggerId && fail) { fail = false; throw new Error('fixture write unavailable') }
+    save(key, value)
+  })
+  await settings.pause(false, 'panel')
+  await h.runtime.idle()
+  expect(current().delivery?.error).toContain('fixture write unavailable')
+  expect(current().undelivered).toHaveLength(2)
+  expect(current().rejectedInputs).toBeUndefined()
+  expect(store.threads.get('direct:' + triggerId)?.subscriptions).toContain(id)
+  expect(messages()).toEqual([])
+  expect(effects.pending('delivery', id)).toBe(true)
+  store.db.prepare("UPDATE effect SET due = 0 WHERE kind = 'delivery' AND key = ?").run(id)
+  await effects.idle('delivery')
+  expect(messages()).toEqual([expect.stringContaining(next.text)])
+  expect(current().rejectedInputs).toHaveLength(1)
+  expect(current().delivery).toBeUndefined()
 })
 
 it('does not publish executor diagnostics through either a poll or a replay', async () => {
