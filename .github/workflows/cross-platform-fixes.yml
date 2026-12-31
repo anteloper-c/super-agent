@@ -1,0 +1,32 @@
+name: Cross-platform targeted regression
+on:
+  push:
+    branches: [ci/cross-platform-fixes-9960fc4]
+    paths: [.github/workflows/cross-platform-fixes.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CI: 'true'
+      GIT_TERMINAL_PROMPT: '0'
+      npm_config_registry: https://registry.npmjs.org/
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install pinned development dependencies
+        run: |
+          npm install --global --ignore-scripts --no-audit --no-fund pnpm@11.7.0
+          pnpm install --ignore-scripts --frozen-lockfile
+      - run: pnpm typecheck
+      - name: Isolated regression with synthetic data
+        run: |
+          pnpm exec vitest run tests/commands.spec.ts tests/deployment.spec.ts tests/sources.spec.ts --maxWorkers 2 --no-cache --testNamePattern 'names only the program and how it ended|requires only the state directory and reads|takes in a new Issue from its notification|keeps one body Trigger for an Issue that a later poll reads again'
