@@ -48,8 +48,14 @@ function fixture(config = JSON.stringify(clients), legacy: string | undefined = 
       receiveDirect: (t: Parameters<Engine['receive']>[0]) => engine.receive(t) }
     const direct = directTasks(host, legacy, config)
     const handlers = new Map<string, Handler>()
+    type HostAuth = (facts: unknown) => string
+    const policies = new Map<string, HostAuth | undefined>()
     const webServer = { host: '127.0.0.1', port: 3082,
-      register: (r: { path: string; handler: Handler }) => { handlers.set(r.path, r.handler); return () => {} } }
+      register: (r: { path: string; handler: Handler; auth?: HostAuth }) => {
+        policies.set(r.path, r.auth)
+        handlers.set(r.path, r.handler)
+        return () => {}
+      } }
     registerHttp({ webServer } as never, { ...host, direct, ready: Promise.resolve() } as unknown as HttpHost)
     async function call(path: string, data?: unknown, id = 'client-a', extra = {}) {
       const handler = handlers.get(path.startsWith('/api/') ? '/api/v1' : '/orchestrator')!
@@ -62,7 +68,7 @@ function fixture(config = JSON.stringify(clients), legacy: string | undefined = 
         end: (s: string) => { json = s } } as unknown as ServerResponse)
       return { status, body: JSON.parse(json) }
     }
-    return { call, engine, store, direct, executor, send, reopen() { close(); return open(false) } }
+    return { call, policies, engine, store, direct, executor, send, reopen() { close(); return open(false) } }
   }
   return open(true)
 }
@@ -154,4 +160,29 @@ it('retries only stalled work, deduplicates actions and respects revocation', as
   expect((await h.call(path + '/retry', { requestId: 'again' })).status).toBe(409)
   h.store.saveSettings({ policy: { sources: { direct: { allowed: [] } } } })
   expect((await h.call(path)).status).toBe(403)
+})
+
+it('admits only a verified native v1 client without a DSH owner session', async () => {
+  const { policies, call, store } = fixture()
+  expect(policies.has('/orchestrator')).toBe(true)
+  expect(policies.get('/orchestrator')).toBeUndefined()
+  const auth = policies.get('/api/v1')!
+  const facts = (id = 'client-a') => ({ transport: 'http', socket: { remoteAddress: '127.0.0.1' },
+    url: new URL('http://127.0.0.1:3082/api/v1/capabilities'),
+    headers: { host: '127.0.0.1:3082', 'x-orchestrator-request': '1', authorization: 'Bearer ' + fake(id) } })
+  const good = facts()
+  expect(auth(good)).toBe('anonymous')
+  expect((await call(good.url.pathname)).status).toBe(200)
+  expect(auth(facts('wrong'))).toBe('required')
+  expect(auth(facts('local'))).toBe('required')
+  expect(auth({ ...good, headers: { ...good.headers, authorization: undefined } })).toBe('required')
+  expect((await call(tasks, undefined, 'wrong'))).toMatchObject({ status: 401 })
+  expect(auth({ ...good, headers: { ...good.headers, origin: 'https://elsewhere.example' } })).toBe('deny')
+  expect(auth({ ...good, headers: { ...good.headers, host: 'localhost:9999' } })).toBe('deny')
+  expect(auth({ ...good, headers: { ...good.headers, 'x-orchestrator-request': undefined } })).toBe('deny')
+  expect(auth({ ...good, socket: { remoteAddress: '192.0.2.1' } })).toBe('deny')
+  expect(auth({ ...good, url: new URL('http://127.0.0.1:3082/orchestrator/api/state') })).toBe('deny')
+  store.saveSettings({ ...store.settings(), policy: { sources: { direct: { allowed: [] } } } })
+  expect(auth(good)).toBe('deny')
+  expect((await call(good.url.pathname)).status).toBe(403)
 })

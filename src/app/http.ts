@@ -282,11 +282,33 @@ async function taskRequest(runtime: HttpHost, req: IncomingMessage, res: ServerR
     else json(res, 500, { error: 'internal_error' })
   }
 }
+// Desktop DSH asks for a host session before dispatching a handler. Its
+// "anonymous" policy means no DSH owner peer, never an anonymous task client.
+// The standalone WebRoute declarations predate this optional route hook.
+type TaskRequestFacts = Pick<IncomingMessage, 'headers' | 'socket'> & { url: URL; transport: string }
+function taskRouteAuth(direct: DirectTasks, port: number | undefined) {
+  return { auth(request: TaskRequestFacts): 'required' | 'anonymous' | 'deny' {
+    if (request.transport !== 'http' || request.socket?.remoteAddress !== '127.0.0.1'
+      || !sameOrigin(request, port) || !request.url.pathname.startsWith(V1 + '/')) return 'deny'
+    try {
+      // Verify the v1 bearer, enabled source, allowed identity and read grant.
+      // taskRequest checks them again and enforces operation and ownership.
+      direct.session(request.headers.authorization, false)
+      return 'anonymous'
+    } catch (error) {
+      // Keep the host's 401 for missing/invalid credentials. Even a valid
+      // browser session cannot authorize the task handler without a bearer.
+      return error instanceof DirectError && error.status === 401 ? 'required' : 'deny'
+    }
+  } }
+}
+
 export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
   if (ctx.webServer.host !== '127.0.0.1') throw new Error('Orchestrator management requires a loopback Web server')
   const table = routes(runtime)
   const disposers = [
-    ...runtime.direct?.v1 ? [ctx.webServer.register({ kind: 'prefix', path: V1, handler: async (req, res) => {
+    ...runtime.direct?.v1 ? [ctx.webServer.register({ kind: 'prefix', path: V1,
+      ...taskRouteAuth(runtime.direct, ctx.webServer.port), handler: async (req, res) => {
       if (!sameOrigin(req, ctx.webServer.port)) return json(res, 403, { error: 'invalid_origin' })
       let url: URL
       try { url = new URL(req.url ?? '/', 'http://localhost') }
