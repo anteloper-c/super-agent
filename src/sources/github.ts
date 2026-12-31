@@ -2,11 +2,13 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { key, type ReceiveResult, type Thread, type Trigger } from '../core/index.ts'
 import { sameName } from '../infra/text.ts'
+import { excluded } from '../github-exclusions.ts'
+import { defaults, explicitKind } from '../github-rules.ts'
 import { GithubAccountsSchema } from '../deployment.ts'
 import { CliError, validItems, type Tally } from '../infra/commands.ts'
 import { ciCounts, ciFact, ciFailures, ciSummary, githubThreadContext, pullChecks } from './github-read.ts'
 import { branchCiTrigger, ciTrigger, commentTrigger, CommentSchema, githubAddress, githubPage, isHumanLogin, isSuperagentOutput,
-  isTaskCommand, issueTrigger, issueTriggerId, IssueSchema, pullTrigger, SOURCE, TASK_COMMAND }
+  issueTrigger, issueTriggerId, IssueSchema, pullTrigger, SOURCE }
   from './github-trigger.ts'
 import { githubLink, sendGithub } from './github-channel.ts'
 import type { GithubComment, GithubIssue, PullRef } from './github-trigger.ts'
@@ -32,9 +34,9 @@ const GithubConfigSchema = GithubAccountsSchema.extend({ pollSeconds: z.number()
   observeCi: z.boolean().default(false) }).strict()
 export type GithubConfig = z.infer<typeof GithubConfigSchema>
 
-/** Match the resolved repository and GitHub thread, never a comment ID or text mentioning #1. */
+/** Match only configured repository/thread pairs, independent of the time boundary. */
 export function excludedGithubThread(ctx: Pick<SourceContext, 'deployment'>, number: unknown): boolean {
-  return (number === 1 || number === '1') && sameName(ctx.deployment.repository, 'anteloper-c/Flinro')
+  return excluded(ctx.deployment, number)
 }
 
 const OBSERVED = { issues: 'observeIssues', pulls: 'observePulls', comments: 'observeComments', ci: 'observeCi' } as const
@@ -57,8 +59,8 @@ export const githubKind: SourceKind<GithubConfig> = {
       hint: { zh: '命令名或绝对路径，通常是用 GH_CONFIG_DIR 登录智能体账号的 gh 包装脚本。智能体以它登录的账号行事，执行器以 gh 调用它。保存时检查它登录的账号能否推送到仓库，然后重启 dsh-superagent。', en: 'A command name or absolute path, usually a gh wrapper signed in to the agent account through GH_CONFIG_DIR. The agent acts as the account it is signed in to, and the Executor calls it as gh. Saving checks that this account can push to the repository, then restarts dsh-superagent.' } },
     { key: 'pollSeconds', type: 'number', advanced: true, min: 60, max: 3600, label: { zh: '轮询间隔 / 秒', en: 'Polling interval / seconds' }, hint: { zh: 'GitHub 要求更长间隔时以 GitHub 为准。', en: 'A longer interval requested by GitHub wins.' } },
     { key: 'failuresBeforeError', type: 'number', advanced: true, min: 1, max: 20, label: { zh: '连续失败几次后报告异常', en: 'Failed polls before reporting an error' }, hint: { zh: '单次网络中断会在下一次轮询时自动重试，不必报告。', en: 'A single network interruption is retried on the next poll and need not be reported.' } },
-    { key: 'commandsOnly', type: 'switch', label: { zh: '只接收明确派单指令', en: 'Receive task commands only' },
-      hint: { zh: `仅接收允许名单中普通用户以 ${TASK_COMMAND} 开头的首行指令，包括智能体自己的账号。指令后用空格、制表符或换行隔开任务内容。自动轮询新 Issue 正文及 Issue/PR 评论，不依赖通知。PR 正文、输出标记和普通讨论不会派单。`, en: `Only allowed human accounts may send a request beginning with ${TASK_COMMAND} on its first line, including the agent account itself. Separate the command and request with a space, tab or line break. Polls new Issue bodies and Issue/PR comments without relying on notifications. PR descriptions, marked output and ordinary discussion never dispatch work.` } },
+    { key: 'commandsOnly', type: 'switch', label: { zh: '仅明确派单', en: 'Explicit requests only' },
+      hint: { zh: '开启时只接受名单内用户在新 Issue 正文或 Issue/PR 评论开头发出的已配置指令或 @请求。关闭后使用提及与观察策略。', en: 'Require a configured command or enabled leading @request from a listed user. Turn off for mention and observation policy.' } },
     { key: 'observeIssues', type: 'switch', label: { zh: '接收仓库里的新 Issue', en: 'Receive new Issues in the repository' },
       hint: { zh: '打开后，没有 @ 智能体的新 Issue 也会收到，由策略的接收表决定是否成为候选。从打开的时候开始，不读以前的。', en: 'New Issues that do not mention the agent are received too, and the Policy\'s admission table decides whether they become candidates. Starts when switched on; earlier ones are not read.' } },
     { key: 'observePulls', type: 'switch', label: { zh: '接收仓库里的新 PR', en: 'Receive new pull requests in the repository' },
@@ -91,7 +93,7 @@ export const githubKind: SourceKind<GithubConfig> = {
     { key: 'bots', type: 'rows', label: { zh: '评论可以成为候选的机器人', en: 'Bots whose comments may become candidates' },
       hint: { zh: '名单里的机器人账号（例如 dependabot[bot]）的评论在来源收到时成为推断的候选，交给评估：评论 @ 了智能体，或者打开了“接收仓库里的评论”。它们不能发起明确的请求，也不能停止工单；其他机器人的评论不接收。', en: 'A comment of a bot account on this list, such as dependabot[bot], becomes an inferred candidate for an assessment when the Source receives it: when it mentions the agent, or with Receive comments in the repository on. Such a comment never makes an explicit request or stops a ticket; other bots\' comments are not admitted.' },
       columns: [{ key: 'id', type: 'text', label: { zh: '账号', en: 'Account' }, pattern: '[A-Za-z0-9\\-]+(\\[bot\\])?' }] }],
-    explicit: { zh: `默认由名单里的账号在 Issue 或评论里 @ 智能体。开启“只接收明确派单指令”后，必须以 ${TASK_COMMAND} 开始首行。`, en: `By default, a listed account mentions the agent in an Issue or comment. With task commands only enabled, the first line must begin with ${TASK_COMMAND}.` },
+    explicit: { zh: '仅明确派单模式使用实例配置的指令或首行 @请求。观察模式按提及和接收表判断。', en: 'Explicit mode uses profile commands or opt-in leading mentions. Observation mode uses mentions and admission rules.' },
     rows(stored) {
       const config = GithubConfigSchema.partial().parse(stored)
       const note = (observed: boolean | undefined) => observed ? { zh: '全部', en: 'All' } : { zh: '仅 @', en: '@ only' }
@@ -119,6 +121,7 @@ export const githubKind: SourceKind<GithubConfig> = {
     },
   },
   facts: (deployment): Record<string, Localized | string> => deployment ? {
+    triggers: [...(deployment.githubRules ?? defaults).commands, ...(deployment.githubRules?.mentions ? ['@' + deployment.github.login] : [])].join(' / '),
     cli: { zh: `当前账号 @${deployment.github.login}`, en: `Current account @${deployment.github.login}` },
   } : {},
 }
@@ -150,7 +153,7 @@ async function watch(ctx: SourceContext, signal: AbortSignal): Promise<void> {
     const config = ctx.config<GithubConfig>(SOURCE)
     let round: Round | undefined
     try {
-      if (config) {
+      if (config && ctx.deployment.cutoverAt) {
         round = newRound(ctx, signal)
         if (failureEpoch !== round.commandEpoch) {
           failureEpoch = round.commandEpoch
@@ -226,19 +229,22 @@ const STREAMS = [
 ] as const
 // A legacy "commands" start belongs to a different parser. Treat a new spelling as a newly enabled
 // stream kind, keeping the GitHub read position while excluding messages from before this upgrade.
-const COMMAND_KIND = `commands:${TASK_COMMAND}`
+function commandKind(ctx: SourceContext): string {
+  const rules = ctx.deployment.githubRules ?? defaults
+  return 'commands:' + JSON.stringify([rules.commands, rules.mentions])
+}
 // A stop during notifications or an earlier stream must not shift a later stream's activation on restart.
 function startCommandStreams(ctx: SourceContext, round: Round): void {
   ctx.atomic(() => {
     for (const { id } of STREAMS) {
       const key = KV.github.stream(id)
       const stored = ctx.state.get(key)
-      const active = stored?.started?.[COMMAND_KIND]
+      const active = stored?.started?.[commandKind(ctx)]
       if (active && stored?.since) continue
       const start = active ?? round.started
       // An ETag is valid only for its original read position.
       ctx.state.set(key, { ...stored?.since ? stored : { since: start },
-        started: { ...stored?.started, [COMMAND_KIND]: start } })
+        started: { ...stored?.started, [commandKind(ctx)]: start } })
     }
   })
 }
@@ -247,7 +253,8 @@ function acceptsMessage(ctx: SourceContext, item: Pick<GithubComment, 'user' | '
   if (isSuperagentOutput(item.body)) return false
   const own = sameName(item.user.login, ctx.deployment.github.login)
   if (!ctx.config<GithubConfig>(SOURCE)?.commandsOnly) return !own
-  return !pullDescription && isHumanLogin(item.user) && isTaskCommand(item.body)
+  const kind = explicitKind(item.body, ctx.deployment.github.login, ctx.deployment.githubRules)
+  return !pullDescription && !!kind && (!own || kind === 'command') && isHumanLogin(item.user)
     && ctx.allowedSender({ source: SOURCE, id: item.user.login })
 }
 /** Backfill may bridge a stream baseline, never the deployment cutover. Prior history protects existing work. */
@@ -274,7 +281,7 @@ function commandsEnabled(ctx: SourceContext, repository: string): boolean {
     && sameName(ctx.deployment.repository, repository)
 }
 function commandBaseline(ctx: SourceContext): string | undefined {
-  const start = ctx.state.get(KV.github.stream('issues'))?.started?.[COMMAND_KIND]
+  const start = ctx.state.get(KV.github.stream('issues'))?.started?.[commandKind(ctx)]
   if (start && z.iso.datetime().safeParse(start).success && Date.parse(start) <= Date.now()) return start
 }
 
@@ -309,7 +316,7 @@ function receiveCommandIssue(ctx: SourceContext, issue: GithubIssue, epoch: numb
       }
       if (issueHistory(ctx, issue.number)?.status === 'known_thread') throw new IssueIntakeRefused('known_thread')
       if (!eligible(ctx.deployment, issue, false)) throw new IssueIntakeRefused('unavailable')
-      return observed(ctx.deployment, issueTrigger(issue, ctx.deployment.github.login, true), issue, issue.created_at)
+      return observed(ctx.deployment, issueTrigger(issue, ctx.deployment.github.login, true, ctx.deployment.githubRules), issue, issue.created_at)
     })
   } catch (error) {
     if (error instanceof IssueIntakeRefused && error.status === 'known_thread') return 'known_thread'
@@ -358,7 +365,7 @@ export async function backfillIssue(ctx: SourceContext, request: BackfillIssueRe
 /** Notification and subscribed-thread reads use the same command-mode baseline as repository polling. */
 function inputSince(ctx: SourceContext, since: string, round: Round, stream: string): number {
   const commandStart = round.commandsOnly
-    ? ctx.state.get(KV.github.stream(stream))?.started?.[COMMAND_KIND] ?? round.started : since
+    ? ctx.state.get(KV.github.stream(stream))?.started?.[commandKind(ctx)] ?? round.started : since
   return Math.max(Date.parse(since), Date.parse(commandStart))
 }
 /** Polls repository-wide streams (new Issues/PRs, comments, default-branch CI); each stream reads from when it was switched on, resets when switched off, and fails independently. */
@@ -394,7 +401,7 @@ async function readStream(ctx: SourceContext, round: Round, id: string, path: st
   const name = KV.github.stream(id)
   const stored = ctx.state.get(name)
   const kinds = [...id === 'issues' ? [...config.observeIssues ? ['issues'] : [], ...config.observePulls ? ['pulls'] : []]
-    : config.observeComments ? ['comments'] : [], ...config.commandsOnly ? [COMMAND_KIND] : []]
+    : config.observeComments ? ['comments'] : [], ...config.commandsOnly ? [commandKind(ctx)] : []]
   const before = typeof stored?.started === 'object' ? stored.started : {}
   const started: Record<string, string> = Object.fromEntries(kinds.map(kind => [kind, before[kind] ?? round.started]))
   const horizon = Math.floor((Date.parse(round.started) - POLL_HORIZON_MS) / 3_600_000) * 3_600_000
@@ -423,17 +430,17 @@ async function readStream(ctx: SourceContext, round: Round, id: string, path: st
       if (!issue.success || excludedGithubThread(ctx, issue.data.number)) continue
       const pr = !!issue.data.pull_request
       if (!eligible(ctx.deployment, issue.data, pr)) continue
-      if (!fresh(issue.data.created_at, config.commandsOnly ? COMMAND_KIND : pr ? 'pulls' : 'issues')
+      if (!fresh(issue.data.created_at, config.commandsOnly ? commandKind(ctx) : pr ? 'pulls' : 'issues')
         || !acceptsMessage(ctx, issue.data, pr)) continue
       if (config.commandsOnly && !pr) receiveCommandIssue(ctx, issue.data, round.commandEpoch)
-      else await ctx.receive(observed(ctx.deployment, pr ? pullTrigger(issue.data, login, config.commandsOnly) : issueTrigger(issue.data, login, config.commandsOnly), issue.data, issue.data.created_at))
+      else await ctx.receive(observed(ctx.deployment, pr ? pullTrigger(issue.data, login, config.commandsOnly, ctx.deployment.githubRules) : issueTrigger(issue.data, login, config.commandsOnly, ctx.deployment.githubRules), issue.data, issue.data.created_at))
       requireCurrentRound(ctx, round)
       nameThread(ctx, issue.data.number, issue.data.title)
       continue
     }
     const number = Number(/\/(?:issues|pulls)\/(\d+)$/.exec((id === 'comments' ? item.issue_url : item.pull_request_url) ?? '')?.[1])
     if (!number || excludedGithubThread(ctx, number)) continue
-    if (!fresh(item.updated_at ?? item.created_at, config.commandsOnly ? COMMAND_KIND : 'comments') || !acceptsMessage(ctx, item)) continue
+    if (!fresh(item.updated_at ?? item.created_at, config.commandsOnly ? commandKind(ctx) : 'comments') || !acceptsMessage(ctx, item)) continue
     const link = id === 'comments' ? item.issue_url : item.pull_request_url
     const expected = 'https://api.github.com/repos/' + ctx.deployment.repository + (id === 'comments' ? '/issues/' : '/pulls/') + number
     if (link?.toLowerCase() !== expected.toLowerCase() || !item.html_url || !after(ctx.deployment.cutoverAt, item.created_at, item.created_at)) continue
@@ -446,7 +453,7 @@ async function readStream(ctx: SourceContext, round: Round, id: string, path: st
     const isPr = !!root.pull_request
     if (!eligible(ctx.deployment, root, isPr, number) || (id === 'review-comments' && !isPr)) continue
     const ref = { number, isPr, ...item.html_url ? { url: item.html_url } : {} }
-    const trigger = commentTrigger(item, ref, id === 'comments' ? 'conversation' : 'inline', login, config.commandsOnly)
+    const trigger = commentTrigger(item, ref, id === 'comments' ? 'conversation' : 'inline', login, config.commandsOnly, ctx.deployment.githubRules)
     if (trigger.text) await ctx.receive(observed(ctx.deployment, trigger, root, item.created_at))
   }
   requireCurrentRound(ctx, round)
@@ -613,7 +620,7 @@ async function readNotified(ctx: SourceContext, round: Round, number: number, it
     const { login } = ctx.deployment.github
     if (pr.created_at && Date.parse(pr.created_at) >= inputSince(ctx, since, round, 'issues') && acceptsMessage(ctx, pr, true)) {
       const opened = { number, title: pr.title ?? '', body: pr.body, user: pr.user, created_at: pr.created_at, html_url: pr.html_url }
-      await ctx.receive(observed(ctx.deployment, pullTrigger(opened, login, round.commandsOnly), pr, pr.created_at))
+      await ctx.receive(observed(ctx.deployment, pullTrigger(opened, login, round.commandsOnly, ctx.deployment.githubRules), pr, pr.created_at))
     }
     await intakeComments(ctx, { number, isPr: true, url: pr.html_url, prAuthor: pr.user.login }, since, round, pr)
     requireCurrentRound(ctx, round)
@@ -655,8 +662,8 @@ async function intakeComments(ctx: SourceContext, ref: PullRef, since: string, r
       if (!Number.isFinite(timestamp) || timestamp < inputSince(ctx, since, round, kind === 'inline' ? 'review-comments' : 'comments')) continue
       if (!acceptsMessage(ctx, comment)) continue
       // A review decision without a body still reaches the ticket: a worker may be waiting for that approval.
-      const trigger = commentTrigger(comment, ref, kind, login, round.commandsOnly)
-      if (trigger.text && comment.html_url) await ctx.receive(observed(ctx.deployment, trigger, root, comment.created_at))
+      const trigger = commentTrigger(comment, ref, kind, login, round.commandsOnly, ctx.deployment.githubRules)
+      if (trigger.text && comment.html_url) await ctx.receive(observed(ctx.deployment, trigger, root, kind === 'review' ? comment.submitted_at : comment.created_at))
     }
   }
   requireCurrentRound(ctx, round)

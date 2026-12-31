@@ -1,3 +1,4 @@
+import { excluded, type GithubExclusions } from './github-exclusions.ts'
 import type { Trigger } from './core/model.ts'
 import type { SettingsVersion } from './app/store.ts'
 
@@ -12,7 +13,7 @@ export function after(cutover: string, root: unknown, event: unknown, now = Date
   return boundary < start && start <= created && created <= now
 }
 
-type Boundary = { cutoverAt: string; repository: string }
+type Boundary = { cutoverAt: string; repository: string; githubRules?: GithubExclusions }
 
 // The generation stamp stays immutable. Only a committed release of command intake can
 // set a later eligibility boundary. Never infer it from boot time or an event cursor.
@@ -23,7 +24,7 @@ export function firstRelease(d: Boundary, revision: number, read: (i: number) =>
     const gh = v?.settings?.sources?.github
     if (!v || v.revision !== i || typeof v.settings.paused !== 'boolean' || typeof gh?.enabled !== 'boolean') return ''
     if (v.settings.paused || !gh.enabled) continue
-    if (gh.config?.commandsOnly !== true || gh.config.repository !== d.repository
+    if (typeof gh.config?.commandsOnly !== 'boolean' || gh.config.repository !== d.repository
       || !(utc(d.cutoverAt) <= utc(v.savedAt) && utc(v.savedAt) <= Date.now())) return ''
     return v.savedAt
   }
@@ -32,7 +33,7 @@ export function firstRelease(d: Boundary, revision: number, read: (i: number) =>
 type Root = { number: number; created_at?: string | undefined; html_url: string }
 export function eligible(d: Boundary, item: Root, pull: boolean, expected = item.number): boolean {
   return Number.isSafeInteger(expected) && expected > 0 && item.number === expected
-    && !(expected === 1 && d.repository.toLowerCase() === 'anteloper-c/flinro')
+    && !excluded(d, expected)
     && item.html_url.toLowerCase() === ('https://github.com/' + d.repository + (pull ? '/pull/' : '/issues/') + expected).toLowerCase()
     && after(d.cutoverAt, item.created_at, item.created_at)
 }

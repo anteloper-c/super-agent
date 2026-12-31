@@ -6,7 +6,12 @@
     port: 3082
 - id: dsh-superagent
   config:
-    stateDir: <absolute path, for example /home/me/.dsh/state/superagent>
-# Feishu is optional: uncomment to enable its Source, then set the bot's lark-cli on the Feishu Source.
+    # Windows example D:/Projects/Example/state or Linux example /srv/example/state.
+    stateDir: <new absolute state directory>
+    cutoverAt: '<UTC cutover ending in Z>'
+    githubCommands: ['/yuer07']
+    githubMentions: false
+    githubExcludedThreads: []
+# Do not enable other sources without compatible thread provenance.
 # - id: dsh-superagent-feishu
 #   disabled: false

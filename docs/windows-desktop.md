@@ -38,7 +38,12 @@ reported loader tree diagnostics for built-in and Super-agent presets.
   already in progress. Preserve authenticated loopback-only Web access.
 - The GitHub reader requires a matching repository and server-side creation
   evidence for both the thread and event. A new comment on an old thread
-  does not qualify. Missing evidence is rejected. Flinro issue 1 is excluded.
+  does not qualify. Missing evidence is rejected. No repository or issue
+  number is special. The effective Windows boundary is the first saved
+  release of command intake, at or after the configured UTC cutover.
+  Optional profile setting `githubExcludedThreads` accepts a list of
+  `owner/repository#number` entries (empty by default). Changing that
+  list requires a new state directory and cutover.
   The command prefix is /yuer07. Keep sender policy in the local configuration.
 - Before switching, ensure the supervisor and panel recognize the desktop
   executable, profile and plugin digest. Require a drained, stopped original

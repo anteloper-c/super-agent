@@ -1,4 +1,5 @@
 /** Plugin configuration and startup verification for repository access and agent CLI identities. */
+import { DEFAULT_COMMAND, githubRules, type GithubRules } from './github-rules.ts'
 import { LIMITS } from './limits.ts'
 import { accessSync, constants, statSync } from 'node:fs'
 import { delimiter, isAbsolute, join } from 'node:path'
@@ -17,6 +18,9 @@ const absolute = (description: string) => s.transform(s.string(), value => {
 }, true).description(`${description} Absolute path.`)
 /** Plugin configuration of the dsh-superagent entry. Volatile fields apply without a restart because dsh-superagent reads them on each use; changing `stateDir` remounts the plugin. */
 export const Config = s.object({
+  githubCommands: s.array(s.string()).default([DEFAULT_COMMAND]).description('Exact first-line commands for this instance.'),
+  githubMentions: s.boolean().default(false).description('Also allow an explicit first-line @agent request from a listed sender.'),
+  githubExcludedThreads: s.array(s.string()).default([]).description('Additional denied threads in owner/repository#number form.'),
   cutoverAt: s.string().default('').description('Exclusive UTC thread creation boundary. Missing or invalid disables the runtime.'),
   stateDir: absolute('Directory for the database, locks, worker shims, the agent\'s git configuration and, by default, the ticket directories.').required(),
   promptMaxChars: s.number().min(LIMITS.promptMaxChars.min).max(LIMITS.promptMaxChars.max).step(1).default(100000)
@@ -28,6 +32,7 @@ export const Config = s.object({
 })
 export type DeploymentConfig = ReturnType<typeof Config>
 export interface Machine {
+  readonly githubRules?: GithubRules
   readonly cutoverAt: string
   stateDir: string
   promptMaxChars: Volatile<number>
@@ -45,7 +50,8 @@ export function machineOf(config: DeploymentConfig): Machine {
   const unknown = Object.keys(config).filter(key => !(key in (Config.dict ?? {})))
   if (unknown.length) throw new Error(`dsh-superagent configuration has keys it does not use: ${unknown.map(key => MOVED[key] ? `${key} (now ${MOVED[key]})` : key).join(', ')}; docs/006-deployment.md lists the keys`)
   const { stateDir, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs } = config
-  return { stateDir, cutoverAt: config.cutoverAt, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs }
+  const rules = githubRules(config.githubCommands, config.githubMentions, config.githubExcludedThreads)
+  return { stateDir, githubRules: rules, cutoverAt: config.cutoverAt, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs }
 }
 
 export const GithubAccountsSchema = z.object({

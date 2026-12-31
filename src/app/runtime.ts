@@ -12,6 +12,7 @@ import type {} from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-skill'
 import type {} from '@deepseek-ai/dsh-subprocess'
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { defaults } from '../github-rules.ts'
 import { admit, utc, proven, after, firstRelease } from '../history.ts'
 import { join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
@@ -102,13 +103,13 @@ export class Runtime extends Service implements SourceHost {
       const report = (error: unknown) => { ctx.logger.warn('dsh-superagent: %s', String(error)) }
       // Never adopt a legacy directory, even when it has a valid SQLite schema.
       const marker = join(machine.stateDir, '.new-threads-v1')
-      const boundary = JSON.stringify([machine.stateDir, machine.cutoverAt])
+      const boundary = JSON.stringify([machine.stateDir, machine.cutoverAt, machine.githubRules ?? defaults])
       const fresh = readdirSync(machine.stateDir).length === 0
       if (fresh) writeFileSync(marker, boundary, { flag: 'wx', mode: 0o600 })
       else if (readFileSync(marker, 'utf8') !== boundary) throw new Error('Use a fresh stateDir for this cutover')
       const store = opened = this.store = new Store(join(machine.stateDir, 'orchestrator.sqlite'), report)
       const generation = record<string>('new-threads-v1')
-      if (fresh && process.platform === 'win32') {
+      if (fresh) {
         // First boot only. Do not load a mutable settings file or touch any previous generation.
         // Commit the disabled settings and the generation together, before Setup can probe an account.
         store.atomic(() => {
@@ -124,11 +125,11 @@ export class Runtime extends Service implements SourceHost {
             },
             policy: { sources: { github: { allowed: [], bots: [] } } },
             eval: { mode: 'off', model: null, timeoutSeconds: 120 },
-            executor: { maxWorkers: 1, directory: join(machine.stateDir, '..', 'work'), model: null, prepare: '', blockedCommands: [] },
+            executor: { maxWorkers: 1, directory: join(machine.stateDir, 'work'), model: null, prepare: '', blockedCommands: [] },
           })
           store.set(generation, boundary)
         })
-      } else if (fresh) store.set(generation, boundary)
+      }
       if (store.get(generation) !== boundary) throw new Error('Unrecognized state generation')
       // No automatic recovery of incomplete work, queued evaluations or unsent effects.
       if (store.db.prepare(`SELECT 1 WHERE EXISTS(SELECT 1 FROM effect)
@@ -257,7 +258,6 @@ export class Runtime extends Service implements SourceHost {
   private release?: { revision: number; repository: string; cutoverAt: string }
   private intakeBoundary(repository: string): string {
     const { cutoverAt } = this.machine
-    if (process.platform !== 'win32') return cutoverAt
     const revision = this.store.get(KV.settings.revision) ?? 0
     if (this.release?.revision === revision && this.release.repository === repository) return this.release.cutoverAt
     const time = firstRelease({ cutoverAt, repository }, revision, i => this.store.get(KV.settings.version(i)))
@@ -266,17 +266,16 @@ export class Runtime extends Service implements SourceHost {
   }
   private intakeDeployment(): Deployment {
     const d = this.setup.deployment
-    if (process.platform !== 'win32') return d
     const settings = this.store.settings()
     const gh = settings.sources.github
-    const live = !settings.paused && gh?.enabled === true && gh.config.commandsOnly === true && gh.config.repository === d.repository
+    const live = !settings.paused && gh?.enabled === true && typeof gh.config.commandsOnly === 'boolean' && gh.config.repository === d.repository
     return { ...d, cutoverAt: live ? this.intakeBoundary(d.repository) : '' }
   }
   private async initialize(): Promise<void> {
     // Completed tickets can wake on follow-ups. Validate their full intake provenance first.
     const repository = record<string>('new-threads-repository')
     const saved = this.store.get(repository)
-    const d = { cutoverAt: this.intakeBoundary(saved ?? ''), repository: saved ?? '' }
+    const d = { cutoverAt: this.intakeBoundary(saved ?? ''), repository: saved ?? '', githubRules: this.machine.githubRules ?? defaults }
     const accepted = new Set<string>()
     const threads = new Set<string>()
     for (const row of this.store.db.prepare('SELECT id,value FROM trigger').iterate()) {
