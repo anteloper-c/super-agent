@@ -52,8 +52,34 @@ $guard = [IO.File]::Open((Join-Path $control 'host.guard'), 'OpenOrCreate', 'Rea
 $child = $null
 $report = Join-Path $review 'host-status.json'
 $startedUtc = [DateTime]::UtcNow.ToString('o')
+# Code 130 can also mean an unexpected interruption. Accept it only when this
+# exact child committed its final, drained stop heartbeat before emitting SIGINT.
+function Test-SuperAgentDrainedExit {
+    param([int]$Code, [string]$Generation, [string]$Id, [int]$WebPort, [int]$ChildId, [string]$Heartbeat)
+    if ($Code -ne 130 -or $Generation -cnotmatch '^[0-9a-f]{32}$') { return $false }
+    try {
+        $s = Get-Content -LiteralPath $Heartbeat -Raw -ErrorAction Stop | ConvertFrom-Json -AsHashtable -ErrorAction Stop
+        if ($s -isnot [System.Collections.IDictionary] -or $s.stopGeneration -isnot [string] -or
+            $s.stopGeneration -cne $Generation -or $s.instance -isnot [string] -or $s.instance -cne $Id -or
+            $s.port -isnot [long] -or $s.port -ne $WebPort -or $s.pid -isnot [long] -or $s.phase -isnot [string] -or
+            $s.pid -ne $ChildId -or $s.phase -cne 'draining') { return $false }
+        foreach ($field in 'running','open','busy','threads','waiting') {
+            if ($s[$field] -isnot [long] -or $s[$field] -ne 0) { return $false }
+        }
+        foreach ($field in 'effects','agentBusy','review') {
+            if ($s[$field] -isnot [bool] -or $s[$field]) { return $false }
+        }
+        return $true
+    } catch { return $false }
+}
+
+$generation = [Guid]::NewGuid().ToString('N')
 function Save-HostState([string]$Phase, [int]$HostPid) {
     $state = @{ instance=$InstanceId; port=$port; phase=$Phase; hostPid=$HostPid; startedUtc=$startedUtc }
+    if ($Phase -in @('exited','failed-exit')) {
+        $state.exitCode = $child.ExitCode
+        $state.drainedStop = $drained
+    }
     $temp = "$report.$PID.tmp"
     [IO.File]::WriteAllText($temp, ($state | ConvertTo-Json -Compress))
     [IO.File]::Move($temp, $report, $true)
@@ -104,6 +130,7 @@ try {
         }
         $info.Environment['DSH_HOME'] = $homeDir
         $info.Environment['SUPERAGENT_INSTANCE_ID'] = $InstanceId
+        $info.Environment['SUPERAGENT_GENERATION'] = $generation
         $info.Environment['SUPERAGENT_CONTROL'] = $control
         $info.Environment['SUPERAGENT_WEB_PORT'] = [string]$port
         Set-SuperAgentDesktopCli -Info $info -DesktopRoot $item.desktopRoot -Profile $item.profile -Pins $pins.desktop
@@ -115,7 +142,8 @@ try {
     $child = [Diagnostics.Process]::Start($info)
     Save-HostState 'running' $child.Id
     $child.WaitForExit()
-    $phase = if ($child.ExitCode -eq 0) { 'exited' } else { 'failed-exit' }
+    $drained = Test-SuperAgentDrainedExit $child.ExitCode $generation $InstanceId $port $child.Id (Join-Path $control 'status.json')
+    $phase = if ($child.ExitCode -eq 0 -or $drained) { 'exited' } else { 'failed-exit' }
     Save-HostState $phase $child.Id
 } finally {
     if ($child) { $child.Dispose() }

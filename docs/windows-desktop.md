@@ -186,3 +186,13 @@ file or panel. The launcher reports dispatch only, not a successful login.
 Use this integration only on a trusted single-user Windows instance. Keep
 the control directory private to the operator. Install the panel and plugin
 together. Older hosts without this integration leave the button disabled.
+
+### Windows shutdown evidence
+
+The controller waits for six continuous idle seconds after a stop request.
+Its final heartbeat carries this launch's unique `stopGeneration` before it
+signals SIGINT. The supervisor records the raw exit code in `review/host-status.json`.
+It accepts 130 only for this child, instance, port and generation with a
+complete drained heartbeat. Missing evidence, a canceled stop or any outstanding
+work leaves a nonzero exit in `failed-exit`. Deploy the matching host script
+and plugin together. Existing failure records still require reconciliation.
