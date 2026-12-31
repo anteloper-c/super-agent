@@ -37,21 +37,20 @@ function host(overrides: Partial<SourceContextDeps> = {}) {
   const outbox = { send: () => {}, status: () => undefined, withdraw: () => {} }
   const engine = new Engine({ repo: store, scope: sources, policy: () => settingsPolicy(store.settings(), sources), assessor, executor, outbox })
   const commands = new Commands(() => deployment, {}, new AbortController().signal)
-  const recordTrigger = vi.fn((trigger: Trigger) => engine.receive(trigger))
-  const receive = async (trigger: Trigger) => { const result = recordTrigger(trigger); engine.evaluateDue(); return result }
+  const receive = vi.fn((trigger: Trigger) => {
+    const result = engine.receive(trigger)
+    if (result === 'stored') store.afterCommit(() => engine.evaluateDue())
+    return result
+  })
   // Record outbound messages in the store without sending them.
   const parts: SourceContextDeps = { store, engine, outbox: { send: message => { store.receipts.add(message) } }, commands, sources, deployment,
     ready: Promise.resolve(), configured: () => true, receive,
-    receiveGuarded: prepare => store.atomic(() => {
-      const result = recordTrigger(prepare())
-      if (result === 'stored') store.afterCommit(() => engine.evaluateDue())
-      return result
-    }), ...overrides }
+    receiveGuarded: prepare => store.atomic(() => receive(prepare())), ...overrides }
   // The Sources' functions take the context; plugin entries and kind callbacks take the host, which builds each kind's context.
   const value = { ...parts, context: (kind: { kind: string; health: readonly string[] }) => sourceContextOf(parts, kind) }
   const context = sourceContextOf(parts, { kind: 'feishu', health: ['github', 'feishu', 'history'] })
   const health = overrides.sources ? healthOf.get(overrides.sources)!.all : board.all
-  return { ...value, ...context, health, store, engine, commands: parts.commands, receive: recordTrigger, executor }
+  return { ...value, ...context, health, store, engine, commands: parts.commands, receive, executor }
 }
 const healthOf = new WeakMap<SourceRegistry, HealthBoard>()
 function emptyRegistry(): SourceRegistry {
