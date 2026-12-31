@@ -67,7 +67,7 @@ it('keeps the Policy to its rules and each Source\'s part, in that Source\'s own
   expect(text()).toContain('名单内的人 @ 机器人或私聊机器人，总是明确的请求')
   await click(find(zh['source.github'], '.dt-subtab'))
   expect(text()).toContain('能发起工作的 GitHub 账号')
-  expect(text()).toContain('默认由名单里的账号在 Issue 或评论里 @ 智能体；开启“只接收明确派单指令”后，必须以 /yuer00 开始首行。')
+  expect(text()).toContain('仅明确派单模式使用实例配置的指令或首行 @请求。观察模式按提及和接收表判断。')
   // A saved account shows as its id; only a row being added is a field.
   expect(all('.dt-part .dt-rows-item .dt-row-label').map(label => label.textContent)).toEqual(['alice'])
 })
@@ -162,7 +162,7 @@ it('lists each Source\'s bots next to its people and saves them, and sets the Gi
   await click(tab(zh['tab.settings']))
   // The GitHub Source receives only what is addressed to the agent until a switch opens a scope of the repository.
   const github = all('.dt-card').find(card => card.querySelector('.dt-card-title')?.textContent === 'GitHub')!
-  expect([...github.querySelectorAll('.dt-switch-row')].map(row => row.textContent)).toEqual(['只接收明确派单指令', '接收仓库里的新 Issue', '接收仓库里的新 PR',
+  expect([...github.querySelectorAll('.dt-switch-row')].map(row => row.textContent)).toEqual(['仅明确派单', '接收仓库里的新 Issue', '接收仓库里的新 PR',
     '接收仓库里的评论', '接收默认分支的 CI'])
   expect([...github.querySelectorAll('.dt-switch-row [role="switch"]')].map(item => item.getAttribute('aria-checked'))).toEqual(['false', 'false',
     'false', 'false', 'false'])
@@ -197,7 +197,7 @@ it('shows the GitHub Source\'s switches for what it receives across the reposito
   await click(tab(en['tab.settings']))
   const github = all('.dt-card').find(card => card.querySelector('.dt-card-title')?.textContent === 'GitHub')!
   expect([...github.querySelectorAll('.dt-switch-row')].map(row => [row.textContent, row.querySelector('[role="switch"]')
-    ?.getAttribute('aria-checked')])).toEqual([['Receive task commands only', 'false'], ['Receive new Issues in the repository', 'true'],
+    ?.getAttribute('aria-checked')])).toEqual([['Explicit requests only', 'false'], ['Receive new Issues in the repository', 'true'],
     ['Receive new pull requests in the repository', 'false'], ['Receive comments in the repository', 'false'],
     ['Receive the default branch\'s CI', 'true']])
   await click(find('Receive comments in the repository', '[role="switch"]'))
@@ -219,7 +219,7 @@ it('saves command mode from the Source panel without enabling the Source, reposi
   const policy = structuredClone(server.settings.policy)
   await mount(en)
   await click(tab(en['tab.settings']))
-  const commandSwitch = () => find('Receive task commands only', '#dt-source-github [role="switch"]')
+  const commandSwitch = () => find('Explicit requests only', '#dt-source-github [role="switch"]')
   expect(commandSwitch().getAttribute('aria-checked')).toBe('false')
   await click(commandSwitch())
   expect(commandSwitch().getAttribute('aria-checked')).toBe('true')

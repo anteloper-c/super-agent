@@ -88,6 +88,8 @@ Run the profile-creation command only for a new installation. If the profile alr
 
 ## Machine configuration
 
+Use a fresh directory for initial migration to source-state-v2. See the Windows transition notes in `docs/windows-desktop.md` for recovery, optional GitHub exclusions and the required Flinro profile override. Use the same state on subsequent restarts. Eligible unfinished work and pending deliveries may resume. Feishu has its own chat and sender policy. It does not need GitHub thread metadata.
+
 Copy [examples/profile.cordis.patch.yml](../examples/profile.cordis.patch.yml) to `~/.dsh/profiles/superagent/cordis.patch.yml`, replacing that file, and replace every `<placeholder>`. For Feishu, also enable the `dsh-superagent-feishu` entry there. The `webserver` entry sets the panel's port.
 
 | Key | Required | Meaning |
@@ -228,23 +230,25 @@ A file in `worker-bin` or `worker-gitconfig` that dsh-superagent did not write s
 
 ## Try it
 
-From an allowed GitHub account, open an Issue or post a comment containing `@<agent login> <request>`. Within a polling interval (one minute by default), Overview should show a Ticket. The agent acknowledges the request, works in its own Session and directory, and delivers in the original conversation. For Feishu, mention the bot in a configured chat.
+In observation mode, from an allowed GitHub account, open a new Issue or post a comment containing `@<agent login> <request>`. Within a polling interval (one minute by default), Overview should show a Ticket. The agent acknowledges the request, works in its own Session and directory, and delivers in the original conversation. In the default explicit mode use the command below.
 
 ### Explicit commands, including a shared GitHub account
 
-This fork adds the GitHub Source switch `commandsOnly`, off by default. Enable it when public discussion should not dispatch work, or when the operator and agent use the same GitHub account. Keep the allowed list limited to the people who may assign work. Every incoming human task message must then come from an allowed regular user account and begin its first line with the case-sensitive command `/yuer00` (two zeros). Separate it from the non-empty request with a space, tab or line break.
+New cross-platform instances initialize the GitHub Source switch `commandsOnly`, on by default. Keep it on when public discussion should not dispatch work, or when the operator and agent use the same GitHub account. Keep the allowed list limited to the people who may assign work. With the default profile, every incoming human task message must then come from an allowed regular user account and begin its first line with the case-sensitive command `/yuer07`. Separate it from the non-empty request with a space, tab or line break.
 
 ```text
-/yuer00 Fix the issue described above, preserving the existing interaction.
+/yuer07 Fix the issue described above, preserving the existing interaction.
 ```
 
 Use a new Issue body or an Issue/PR conversation comment. PR descriptions never dispatch work in this mode. Normal discussion, bare mentions, quoted commands, unlisted senders and automated accounts are filtered before messages reach existing tickets, including their follow-ups. Reads of discussion history remain available as context and are explicitly labelled as granting no new authorization; work authority comes from admitted triggers and the ticket's mandate. The Source checks the current allowed list before every delivery, so removing an account also prevents new commands from reaching its subscribed tickets.
 
-Command mode polls repository Issue bodies and conversation/review comments independently of notification delivery, without enabling `observeIssues`, `observePulls`, `observeComments` or `observeCi`. It starts at activation, does not import earlier Issue bodies, and preserves its cursor across retries. Post a new comment instead of editing an old Issue body. Default-branch CI cannot start new work in command mode, even if `observeCi` is enabled; CI and lifecycle feedback for PRs already bound to tickets keep working. Changing command mode invalidates in-flight assessments under the previous authorization mode. With command mode off, the original mention/observation behavior and exclusion of the agent account's own messages remain in force.
+Command mode polls repository Issue bodies and conversation/review comments independently of notification delivery, without enabling `observeIssues`, `observePulls`, `observeComments` or `observeCi`. It starts at activation, does not import earlier Issue bodies, and preserves its cursor across retries. Post a new comment instead of editing an old Issue body. Default-branch CI cannot start new work in command mode, even if `observeCi` is enabled; CI events without verifiable thread evidence cannot dispatch a new ticket. Changing command mode invalidates in-flight assessments under the previous authorization mode. With command mode off, the original mention/observation behavior and exclusion of the agent account's own messages remain in force.
 
-Messages containing a `<!-- dsh-superagent:... -->` output marker are never ingested as tasks, even if they quote `/yuer00`. Prefer the existing reply tools: the outbox adds its stable marker automatically. When a worker writes a comment, review or PR description directly through `gh`, require it to append `<!-- dsh-superagent:output -->` in the team's delivery instructions. A shared GitHub identity alone cannot distinguish a human from an agent: an unmarked automated comment that exactly uses the command syntax cannot be reliably recognized as output. Do not treat the marker convention as a separate identity boundary.
+Messages containing a `<!-- dsh-superagent:... -->` output marker are never ingested as tasks, even if they quote `/yuer07`. Prefer the existing reply tools: the outbox adds its stable marker automatically. When a worker writes a comment, review or PR description directly through `gh`, require it to append `<!-- dsh-superagent:output -->` in the team's delivery instructions. A shared GitHub identity alone cannot distinguish a human from an agent: an unmarked automated comment that exactly uses the command syntax cannot be reliably recognized as output. Do not treat the marker convention as a separate identity boundary.
 
 ## Upgrade
+
+> Do not reuse a pre-cross-platform state directory. The following upgrade sequence applies only to compatible state generations.
 
 1. Wait until no Executor is in the middle of a turn.
 2. Back up `<stateDir>/orchestrator.sqlite`.

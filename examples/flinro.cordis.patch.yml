@@ -1,0 +1,6 @@
+# Merge this section into the NEW Flinro profile before first start.
+# Use an empty directory. Keep both Sources disabled until setup is reviewed.
+- id: dsh-superagent
+  config:
+    stateDir: <new absolute state directory>
+    githubExcludedThreads: ['anteloper-c/Flinro#1']

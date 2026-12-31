@@ -1,6 +1,7 @@
 /** Normalizes GitHub issues, pull requests, comments, reviews, and CI transitions into domain Triggers. */
 import { z } from 'zod'
 import { key, type ChannelRef, type Trigger } from '../core/index.ts'
+import { defaults, explicitKind } from '../github-rules.ts'
 import { escapeRegExp, sameName } from '../infra/text.ts'
 
 export const SOURCE = 'github'
@@ -47,9 +48,9 @@ export const isHumanLogin = (user: { login: string; type?: string }): boolean =>
   !/\[bot\]$/.test(user.login) && (!user.type || user.type === 'User')
 /** Any of our delivery markers identifies output, even when a reply quotes a task command. */
 export const isSuperagentOutput = (body: string | null | undefined): boolean => /<!--\s*dsh-superagent\s*:/i.test(body ?? '')
-/** A task command starts the first line, outside quoted text or code, and includes a non-empty request. */
-export const isTaskCommand = (body: string | null | undefined): boolean =>
-  /^\/yuer00(?:[ \t]+|\r?\n)(?=\s*\S)/.test(body ?? '') && !isSuperagentOutput(body)
+/** Only the profile's configured slash commands can admit the operator's own messages. */
+export const isTaskCommand = (body: string | null | undefined, rules = defaults): boolean =>
+  explicitKind(body, '', rules) === 'command'
 /** Formats an inline review comment's file:line and the trailing lines of its diff hunk, which GitHub ends at the commented line. */
 export function reviewPlace(comment: GithubComment): string {
   const line = comment.line ?? comment.original_line
@@ -64,17 +65,17 @@ function commentText(comment: GithubComment, kind: 'conversation' | 'inline' | '
 }
 export const mentions = (text: string, login: string): boolean =>
   new RegExp(`(?:^|[^a-zA-Z0-9_@])@${escapeRegExp(login)}(?![a-zA-Z0-9_-])`, 'i').test(text)
-const author = (user: { login: string; type?: string }, agent: string, body?: string | null, command = false) =>
+const author = (user: { login: string; type?: string }, agent: string, body?: string | null, command = false, rules = defaults) =>
   ({ actor: { source: SOURCE, id: user.login }, human: isHumanLogin(user) && !isSuperagentOutput(body)
-    && (!sameName(user.login, agent) || (command && isTaskCommand(body))) })
+    && (!sameName(user.login, agent) || (command && isTaskCommand(body, rules))) })
 /** Builds a trigger for a comment or review; text is empty for a bodyless comment or a `COMMENTED` review without a body. */
-export function commentTrigger(comment: GithubComment, ref: PullRef, kind: 'conversation' | 'inline' | 'review', agent: string, command = false): Trigger {
+export function commentTrigger(comment: GithubComment, ref: PullRef, kind: 'conversation' | 'inline' | 'review', agent: string, command = false, rules = defaults): Trigger {
   const at = comment.updated_at ?? comment.submitted_at ?? comment.created_at ?? new Date().toISOString()
   const version = comment.updated_at ?? comment.submitted_at ?? ''
   const id = key('github-comment', comment.html_url ?? `github:${ref.number}`, String(comment.id), version)
-  return { id, source: SOURCE, threads: [{ source: SOURCE, id: String(ref.number) }], ...author(comment.user, agent, comment.body, command), at,
+  return { id, source: SOURCE, threads: [{ source: SOURCE, id: String(ref.number) }], ...author(comment.user, agent, comment.body, command, rules), at,
     text: commentText(comment, kind),
-    ...((command && isTaskCommand(comment.body)) || mentions(comment.body ?? '', agent) ? { addressed: 'mention' as const } : {}),
+    ...((command && isTaskCommand(comment.body, rules)) || mentions(comment.body ?? '', agent) ? { addressed: 'mention' as const } : {}),
     channel: githubChannel(ref.number, comment.html_url ?? undefined),
     ...(comment.html_url ?? ref.url ? { url: comment.html_url ?? ref.url } : {}),
     meta: { number: ref.number, isPr: ref.isPr, ...(ref.prAuthor ? { prAuthor: ref.prAuthor } : {}), commentId: comment.id, kind,
@@ -82,16 +83,17 @@ export function commentTrigger(comment: GithubComment, ref: PullRef, kind: 'conv
       ...comment.path ? { path: comment.path, line: comment.line ?? comment.original_line ?? null } : {},
       ...comment.in_reply_to_id ? { inReplyTo: comment.in_reply_to_id } : {} } }
 }
+export const issueTriggerId = (number: number): string => key('github-issue', String(number))
 /**
  * Builds the trigger for a newly opened Issue's title and body.
  * The ID is the same as when Issue bodies were stored previously, so already-stored bodies are not ingested again.
  */
-export function issueTrigger(issue: Opened, agent: string, command = false): Trigger {
+export function issueTrigger(issue: Opened, agent: string, command = false, rules = defaults): Trigger {
   const body = issue.body ?? ''
-  return { id: key('github-issue', String(issue.number)), source: SOURCE,
-    threads: [{ source: SOURCE, id: String(issue.number) }], ...author(issue.user, agent, body, command), at: issue.created_at,
+  return { id: issueTriggerId(issue.number), source: SOURCE,
+    threads: [{ source: SOURCE, id: String(issue.number) }], ...author(issue.user, agent, body, command, rules), at: issue.created_at,
     text: `${issue.title}\n\n${body}`,
-    ...((command && isTaskCommand(body)) || mentions(body, agent) ? { addressed: 'mention' as const } : {}),
+    ...((command && isTaskCommand(body, rules)) || mentions(body, agent) ? { addressed: 'mention' as const } : {}),
     channel: githubChannel(issue.number, issue.html_url), url: issue.html_url,
     meta: { number: issue.number, isPr: false, kind: 'issue', ...(command ? { taskCommand: true } : {}) } }
 }
@@ -99,8 +101,8 @@ export function issueTrigger(issue: Opened, agent: string, command = false): Tri
  * Builds the trigger for a newly opened PR's title and description.
  * PR and Issue numbers share one sequence in GitHub and never collide, so this reuses `issueTrigger`'s `github-issue` ID format.
  */
-export function pullTrigger(pull: Opened, agent: string, command = false): Trigger {
-  return { ...issueTrigger(pull, agent, command), meta: { number: pull.number, isPr: true, prAuthor: pull.user.login, kind: 'pull',
+export function pullTrigger(pull: Opened, agent: string, command = false, rules = defaults): Trigger {
+  return { ...issueTrigger(pull, agent, command, rules), meta: { number: pull.number, isPr: true, prAuthor: pull.user.login, kind: 'pull',
     ...(command ? { taskCommand: true } : {}) } }
 }
 /** Builds a trigger for a default-branch CI transition; default-branch CI has no person to reply to, so it has no `channel`. */

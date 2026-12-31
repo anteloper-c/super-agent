@@ -1,5 +1,7 @@
 # dsh-superagent
 
+> **Cross-platform branch** · [Windows 与 Linux 配置及触发方式](docs/cross-platform.md). Start with a fresh profile and state directory. See the branch guide before using older setup instructions.
+
 > **Research prototype for reference only, not an official DeepSeek product.** This code grew out of our team's day-to-day development work, with much of the engineering done by coding agents. Treat it as research code, not production-ready software. It may still contain bugs, and its coding style and engineering practices may be inconsistent. Review and adapt it before using it in your own environment.
 >
 > We have adapted it for publication, so it is not identical to our internal version or the implementation described in *Exploring Super-agent Design: Towards a More Autonomous Agent System*. Some designs discussed in the article are directions for future development and are not implemented in this prototype.
@@ -31,6 +33,8 @@ Read the numbered documents in order; each builds only on the ones before it.
 - [008 Cookbook](docs/008-cookbook.md): adding a Source
 
 ## Development
+
+Use English by default for code comments, commit messages, pull request descriptions and contributor documentation. Keep localized text in its target language.
 
 `pnpm check` runs the typecheck, the tests and the build.
 

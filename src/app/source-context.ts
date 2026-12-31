@@ -1,5 +1,5 @@
 /** Scoped runtime context exposed to each Source kind, isolating Sources from direct Store or Engine access. */
-import type { EngineForSources, ReceiveResult, Trigger } from '../core/index.ts'
+import type { EngineForSources } from '../core/index.ts'
 import type { Deployment } from '../deployment.ts'
 import type { Commands } from '../infra/commands.ts'
 import type { SetupProblem } from '../setup.ts'
@@ -8,6 +8,7 @@ import type { SourceRegistry } from '../sources/registry.ts'
 import type { Outbox } from './outbox.ts'
 import type { Store } from './store.ts'
 import { allowedSender } from '../policy.ts'
+import { intakeHeld } from './local-control.ts'
 
 export interface SourceContextDeps {
   readonly store: Pick<Store, 'atomic' | 'get' | 'set' | 'delete' | 'keys' | 'threads' | 'tickets' | 'triggers' | 'read' | 'settings'>
@@ -24,7 +25,8 @@ export interface SourceContextDeps {
   /** Why setup found no Feishu bot even though the Feishu Source names a CLI. */
   readonly feishuProblem?: SetupProblem | undefined
   /** Hands a Trigger to the Engine and schedules the pass that assesses it. */
-  receive(trigger: Trigger): ReceiveResult | Promise<ReceiveResult>
+  receive: SourceContext['receive']
+  receiveGuarded?: NonNullable<SourceContext['receiveGuarded']>
 }
 
 /**
@@ -41,11 +43,13 @@ export function sourceContextOf(deps: SourceContextDeps, kind: { kind: string; h
     configured: () => deps.configured(),
     get problem() { return [deps.feishuProblem, deps.setupProblem].find(problem => problem?.place === kind.kind) },
     config: <C extends Record<string, unknown>>(id: string) => {
+      if (intakeHeld()) return undefined
       const instance = deps.sources.instance<C>(id)
       return instance?.enabled ? instance.config : undefined
     },
     allowedSender: actor => !!allowedSender(store.settings(), actor),
     receive: trigger => deps.receive(trigger),
+    ...typeof deps.receiveGuarded === 'function' && { receiveGuarded: deps.receiveGuarded.bind(deps) },
     atomic: work => store.atomic(work),
     state: {
       get: name => store.get(name),

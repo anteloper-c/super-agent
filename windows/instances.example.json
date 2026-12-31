@@ -1,0 +1,22 @@
+[
+  {
+    "id": "example-a",
+    "name": "Project A",
+    "profile": "project-a",
+    "root": "D:\\Projects\\Super-agent-Instance\\Instances\\project-a",
+    "port": 13101,
+    "desktopRoot": "D:\\Apps\\DeepSeek Harness",
+    "pwsh": "C:\\Program Files\\PowerShell\\7\\pwsh.exe",
+    "pinsSha256": "REPLACE_WITH_REVIEWED_SHA256"
+  },
+  {
+    "id": "example-b",
+    "name": "Project B",
+    "profile": "project-b",
+    "root": "D:\\Projects\\Super-agent-Instance\\Instances\\project-b",
+    "port": 13102,
+    "desktopRoot": "D:\\Apps\\DeepSeek Harness",
+    "pwsh": "C:\\Program Files\\PowerShell\\7\\pwsh.exe",
+    "pinsSha256": "REPLACE_WITH_REVIEWED_SHA256"
+  }
+]

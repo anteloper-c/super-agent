@@ -190,7 +190,29 @@ export class Store implements Repositories {
   saveSettings(value: unknown, record: Omit<SettingsVersion, 'revision' | 'savedAt' | 'settings'> = { source: 'internal', policyVersion: '', policyChanged: false, notified: [] }): Settings {
     const settings = SettingsSchema.parse(value)
     return this.atomic(() => {
-      this.settingsVersions.save(revision => ({ ...record, revision, savedAt: new Date().toISOString(), settings }))
+      const previous = this.settings().sources.github
+      const current = settings.sources.github
+      const version = this.settingsVersions.save(revision => ({ ...record, revision, savedAt: new Date().toISOString(), settings }))
+      // Polls can miss both transitions during a single API call. Bind each change to the
+      // committed settings revision, even if the clock has not advanced between saves.
+      const wasOn = previous?.enabled === true && previous.config.commandsOnly === true
+      const isOn = current?.enabled === true && current.config.commandsOnly === true
+      // A Source restart invalidates outstanding reads even outside command mode.
+      // Changing default-branch observation must not invalidate command previews or PR CI.
+      if ((previous?.config.observeCi === true) !== (current?.config.observeCi === true)) {
+        this.set(KV.settings.githubBranchCiEpoch, version.revision)
+      }
+      if (wasOn !== isOn || (previous?.enabled ?? true) !== (current?.enabled ?? true)) {
+        this.set(KV.settings.githubCommandEpoch, version.revision)
+        // Re-enable only. Keep read positions, validators and unrelated observation starts.
+        // The first poll establishes the new spelling's activation before any remote read.
+        if (isOn) for (const name of this.keys(KV.github.stream)) {
+          const stream = this.get(name)
+          if (!stream?.started) continue
+          const started = Object.fromEntries(Object.entries(stream.started).filter(([kind]) => !kind.startsWith('commands:')))
+          if (Object.keys(started).length !== Object.keys(stream.started).length) this.set(name, { ...stream, started })
+        }
+      }
       if (record.block) this.set(KV.settings.block(record.block), this.blockRevision(record.block) + 1)
       return settings
     })
