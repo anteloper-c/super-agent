@@ -50,3 +50,21 @@ reported loader tree diagnostics for built-in and Super-agent presets.
   history boundary or automatically resume intake.
 
 Keep profiles, keys, helper configuration, local logs and ticket data outside Git.
+
+
+## Desktop CLI descriptor (PowerShell 7)
+
+The function in windows/DesktopCli.ps1 prepares a ProcessStartInfo without
+starting anything. It takes a blank executable and argument list, an existing
+private environment, the desktop installation root, a profile name and a
+hashtable of reviewed SHA-256 pins. The keys Exe, Asar and Cmd correspond to
+DeepSeek Harness.exe, resources/app.asar and resources/runtime/cli/bin/dsh.cmd.
+Keep the pins local and protect their integrity in the supervisor. On a desktop
+update, review the wrapper and the plugin compatibility before changing pins.
+
+Call the function after constructing the environment so the Electron mode
+variable survives. It uses the desktop wrapper's direct executable and four
+separate arguments. This lets the supervisor track the host PID rather than a
+temporary shell. A controller that recognizes only node.exe cannot reliably
+manage this host. Keep the descriptor staged until the controller can check
+the exact path, process generation, PID and a current application heartbeat.
