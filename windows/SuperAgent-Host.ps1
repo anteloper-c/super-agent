@@ -103,6 +103,23 @@ try {
             if ($value) { $info.Environment[$name] = $value }
         }
         $info.Environment['DSH_HOME'] = $homeDir
+        # Never inherit clients from another instance. The registry pins this instance's
+        # host manifest. Only the digest-based v1 client list can be opted in here.
+        if ($pins.ContainsKey('taskClients')) {
+            $clients = $pins['taskClients']
+            if ($clients -isnot [array] -or $clients.Count -gt 64) {
+                throw 'Invalid task client list in instance manifest.'
+            }
+            foreach ($client in $clients) {
+                if ($client -isnot [System.Collections.IDictionary] -or
+                    $client['sha256'] -cnotmatch '^[a-fA-F0-9]{64}$' -or
+                    @($client.Keys | Where-Object { $_ -cnotin @('id','sha256','permissions','models') }).Count) {
+                    throw 'Expected digest-only task client settings.'
+                }
+            }
+            # -InputObject preserves a single-client array. The plugin validates all grants.
+            $info.Environment['DSH_SUPERAGENT_TASK_CLIENTS'] = ConvertTo-Json -InputObject $clients -Depth 10 -Compress
+        }
         $info.Environment['SUPERAGENT_INSTANCE_ID'] = $InstanceId
         $info.Environment['SUPERAGENT_CONTROL'] = $control
         $info.Environment['SUPERAGENT_WEB_PORT'] = [string]$port
