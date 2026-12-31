@@ -19,6 +19,8 @@ export function family<V, A extends unknown[] = [string]>(prefix: string, format
 }
 
 export const KV = {
+  taskModel: family<import('./policy.ts').RoleModel>('task-worker-model:'),
+  taskAction: family<string>('task-action:'),
   /** Store: current database schema version. */
   store: { schema: record<number>('schema') },
   /** Settings: current revision, per-block revision, and saved settings snapshots (including the current one). */

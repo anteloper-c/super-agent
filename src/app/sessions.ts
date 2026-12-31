@@ -147,7 +147,9 @@ export class Sessions {
     }
     if ('error' in result) throw result.error
     const settings = this.host.store.settings()
-    await initializeRoleModel(ctx, result.agent, role === 'orchestrator' ? settings.eval.model : settings.executor.model)
+    const ticketId = role === 'worker' ? ticketOfSession(id) : undefined
+    const selected = ticketId ? this.host.store.get(KV.taskModel(ticketId)) : undefined
+    await initializeRoleModel(ctx, result.agent, role === 'orchestrator' ? settings.eval.model : selected ?? settings.executor.model)
     await this.decorate(result.agent)
     ctx.permissionPresets.set(result.agent.session, 'danger-full-access')
     await ctx.sessionController.rename({ sessionId: id as SessionId, title })

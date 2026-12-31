@@ -181,6 +181,10 @@ export class Engine {
   inputsDelivered(ticketId: string, assignmentId: string, inputIds: string[]): void {
     this.repo.atomic(() => { this.assignments.delivered(ticketId, assignmentId, inputIds) })
   }
+  /** Reject a legacy private input only while it still heads the same running assignment's queue. */
+  rejectForeignInput(ticketId: string, assignmentId: string, inputId: string): boolean {
+    return this.repo.atomic(() => this.assignments.rejectForeignInput(ticketId, assignmentId, inputId))
+  }
   /**
    * The Executor's fact that the worker's Session of an open ticket took the messages that carried Inputs into a step, from
    * which its model reads them: a report or the end of a turn after that counts them as read at the ticket's end.
@@ -219,6 +223,11 @@ export class Engine {
    * @throws UserError when the ticket is unknown or has ended.
    */
   note(ticketId: string, text: string): Ticket { return this.repo.atomic(() => this.tickets.note(ticketId, text)) }
+
+  /** A private follow-up stays on the owning ticket and cannot attach a thread or reopen work. */
+  directMessage(ticketId: string, sender: string, id: string, text: string): Ticket {
+    return this.repo.atomic(() => this.tickets.directMessage(ticketId, sender, id, text))
+  }
   /**
    * An Executor's hand-back of a message that reached its ticket but asks for more than it: see `Evals.handback`.
    * @returns whether it was queued for Eval: false while another ticket still decides it, and for one this ticket did not decide (see `Evals.handback`).
@@ -267,4 +276,4 @@ export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'reeva
 export type EngineForSettings = Pick<Engine, 'policyChanged'>
 /** What the Executor tells the Engine, and what its workers ask of it. */
 export type EngineForExecutor = Pick<Engine, 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'turnEnded' | 'deliveryFailed'
-  | 'assignmentInterrupted' | 'report' | 'markUnrelated' | 'handback' | 'followForContext' | 'reply'>
+  | 'rejectForeignInput' | 'assignmentInterrupted' | 'report' | 'markUnrelated' | 'handback' | 'followForContext' | 'reply'>

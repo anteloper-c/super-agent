@@ -16,7 +16,7 @@ import { defaults } from '../github-rules.ts'
 import { join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
 import { Engine, key, reasonText, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
-import { allowedSender, settingsPolicy } from '../policy.ts'
+import { privateSource, settingsPolicy } from '../policy.ts'
 import { SourceRegistry } from '../sources/registry.ts'
 import { Commands } from '../infra/commands.ts'
 import type { Deployment, Machine } from '../deployment.ts'
@@ -33,6 +33,7 @@ import { TextCache } from './cache.ts'
 import { Effects } from './effects.ts'
 import { Prompts } from './prompts.ts'
 import { registerHttp, type HttpHost } from './http.ts'
+import { directTasks } from './direct-tasks.ts'
 import type { LinkTarget } from './views/records.ts'
 import { candidateCard, repliedTo, sourceLink, type LinkHost } from './links.ts'
 import { eventNotice, followupNotice } from './notices.ts'
@@ -101,7 +102,8 @@ export class Runtime extends Service implements SourceHost {
       const report = (error: unknown) => { ctx.logger.warn('dsh-superagent: %s', String(error)) }
       // Never adopt a legacy directory, even when it has a valid SQLite schema.
       const marker = join(machine.stateDir, '.source-state-v2')
-      const boundary = JSON.stringify([machine.stateDir, machine.githubRules ?? defaults])
+      // Never let either release line silently adopt the other's queued work or private data.
+      const boundary = JSON.stringify([machine.stateDir, machine.githubRules ?? defaults, 'unified-task-api-v1'])
       const fresh = readdirSync(machine.stateDir).length === 0
       if (fresh) writeFileSync(marker, boundary, { flag: 'wx', mode: 0o600 })
       else if (readFileSync(marker, 'utf8') !== boundary) throw new Error('Profile or state format changed; use a fresh stateDir')
@@ -168,7 +170,7 @@ export class Runtime extends Service implements SourceHost {
       const outbox = this.outbox = new Outbox({ store, effects, sources, commands, paused: () => this.paused() })
       const { assessor, executor } = this
       const policy = () => settingsPolicy(store.settings(), sources)
-      const engine = this.engine = new Engine({ repo: store, scope: sources, policy, assessor, executor,
+      const engine = this.engine = new Engine({ repo: store, scope: sources, privateSource, policy, assessor, executor,
         outbox, prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome), emit: event => {
           // Notify the main Session only about domain events it did not initiate itself.
           const notice = this.quiet ? undefined : eventNotice(event, id => store.tickets.get(id))
@@ -242,6 +244,11 @@ export class Runtime extends Service implements SourceHost {
   }
   checkSetup(): void { this.setup.check() }
   receive(trigger: Trigger): ReceiveResult { return this.passes.receive(trigger) }
+  /** Reuse the same synchronous intake and after-commit scheduling as the GitHub reader. */
+  receiveDirect(trigger: Trigger): ReceiveResult {
+    if (trigger.source !== 'direct' || !this.sourceDeps.receiveGuarded) return 'filtered'
+    return this.sourceDeps.receiveGuarded(() => trigger)
+  }
   idle(): Promise<void> { return this.passes.idle() }
   pump(): Promise<void> { return this.passes.pump() }
   sendReplies(): Promise<void> { return this.outbox.sent() }
@@ -274,9 +281,12 @@ export class Runtime extends Service implements SourceHost {
   }
   private httpHost(): HttpHost {
     const runtime = this
-    const { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks, setup, passes } = this
-    return { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks,
+    const { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, sourceLinks, setup, passes } = this
+    const direct = directTasks(this, process.env.DSH_SUPERAGENT_DIRECT_TOKEN_SHA256, process.env.DSH_SUPERAGENT_TASK_CLIENTS)
+    return { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, sourceLinks, direct,
       get github() { return runtime.toolHost.github },
+      // initialize() registers HTTP before its promise is assigned to runtime.ready.
+      get ready() { return runtime.ready },
       get deployment() { return setup.deployment },
       get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem },
       configured: () => setup.configured(), links: () => runtime.links(), ticketEnvironment: ticket => runtime.ticketEnvironment(ticket),

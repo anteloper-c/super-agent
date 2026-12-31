@@ -1,11 +1,24 @@
 /** Read-only Store queries for views, tools, and Source polling. */
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite'
-import type { Decision, Thread, Trigger } from '../core/index.ts'
+import type { Decision, Thread, Ticket, Trigger } from '../core/index.ts'
 import type { Dropped, Receipt, TimelinePlace } from './store.ts'
 
 export function storeReads(db: DatabaseSync) {
   const values = <T>(sql: string, ...parameters: SQLInputValue[]): T[] => db.prepare(sql).all(...parameters).map(row => JSON.parse(String(row.value)) as T)
   return {
+  /** Page after filtering by the authenticated owner, never after retrieving another client's page. */
+  directPage: (owner: string | undefined, offset: number, limit: number): Ticket[] => values<Ticket>(
+    `SELECT value FROM ticket WHERE value ->> '$.mandate.actor.source' = 'direct'
+      AND (? IS NULL OR value ->> '$.mandate.actor.id' = ?) ORDER BY rowid DESC LIMIT ? OFFSET ?`,
+    owner ?? null, owner ?? null, limit, offset),
+  /** Count only direct requests, including pre-upgrade rows. The thread index bounds the history scan to direct IDs. */
+  directUsage: () => {
+    const retained = db.prepare(`SELECT COUNT(*) AS n, COALESCE(SUM(length(CAST(t.value AS BLOB))), 0) AS bytes
+      FROM trigger_thread x JOIN trigger t ON t.id = x.id WHERE x.thread GLOB 'direct:*'`).get()!
+    const active = db.prepare(`SELECT COUNT(*) AS n, COUNT(*) FILTER (WHERE value ->> '$.assignments[#-1].state' = 'pending') AS pending
+      FROM ticket WHERE open = 1 AND value ->> '$.mandate.actor.source' = 'direct'`).get()!
+    return { retained: Number(retained.n), bytes: Number(retained.bytes), open: Number(active.n), pending: Number(active.pending) }
+  },
   /** Newest first by arrival (`rowid`) order rather than trigger timestamp. */
   recentTriggers: (offset = 0, limit = 50): Trigger[] => db.prepare('SELECT value FROM trigger ORDER BY rowid DESC LIMIT ? OFFSET ?').all(limit, offset).map(row => JSON.parse(String(row.value)) as Trigger),
   /** Per-source trigger counts since `since`, plus the latest arrival timestamp across all time. */

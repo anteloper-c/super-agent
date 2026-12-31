@@ -1,6 +1,6 @@
 # dsh-superagent
 
-> **Cross-platform branch** · [Windows 与 Linux 配置及触发方式](docs/cross-platform.md). Start with a fresh profile and state directory. See the branch guide before using older setup instructions.
+> **Experimental · feature/unified-task-api** · [Unified local task API and release policy](docs/unified-task-api.md) · [Windows and Linux](docs/cross-platform.md). Keep the stable `feature/cross-platform` deployment, state, profile and credentials separate.
 
 > **Research prototype for reference only, not an official DeepSeek product.** This code grew out of our team's day-to-day development work, with much of the engineering done by coding agents. Treat it as research code, not production-ready software. It may still contain bugs, and its coding style and engineering practices may be inconsistent. Review and adapt it before using it in your own environment.
 >
@@ -11,6 +11,8 @@ dsh-superagent is a proactive coding agent for one GitHub repository, packaged a
 It is also a way of working with an agent: **take as little human attention as possible, and give as much value as possible.** An agent that can act for a whole team can also waste a whole team's attention, so it acts only when asked or when a rule the team wrote allows it, and speaks only when someone must act or can use a result. [docs/000-philosophy.md](docs/000-philosophy.md) explains the principle and what it asks of the operator.
 
 ## Setup
+
+Any trusted native client can use the optional [v1 task API](docs/unified-task-api.md). The [legacy two-route protocol](docs/direct-task-api.md) remains available separately. Both are disabled without host configuration.
 
 Setup has many steps, so an agent does it with you. Ask your coding agent:
 

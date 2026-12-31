@@ -18,6 +18,7 @@ import type { PromptVersion, Prompts } from './prompts.ts'
 import type { Sessions } from './sessions.ts'
 import type { Settings } from './settings.ts'
 import { KV } from '../kv.ts'
+import { visibleToWorker } from '../policy.ts'
 import type { Store } from './store.ts'
 import type { TextCache } from './cache.ts'
 
@@ -92,8 +93,9 @@ function list<T>({ offset, limit }: Read, fetch: (offset: number, count: number)
   return { items: items.slice(0, size), next_offset: items.length > size ? offset + size : null }
 }
 /** Check whether a worker session's ticket is authorized to read a trigger (via delivery, ticket origin, or followed thread). */
-const readable = (host: ResourceHost, ticket: Ticket, trigger: Trigger): boolean => reached(ticket, trigger, key => host.store.threads.get(key))
-  || ticket.origin.triggerIds.includes(trigger.id) || trigger.threads.some(ref => ticket.follows?.some(follow => follow.thread === threadKey(ref)))
+const readable = (host: ResourceHost, ticket: Ticket, trigger: Trigger): boolean => visibleToWorker(ticket, trigger)
+  && (reached(ticket, trigger, key => host.store.threads.get(key)) || ticket.origin.triggerIds.includes(trigger.id)
+    || trigger.threads.some(ref => ticket.follows?.some(follow => follow.thread === threadKey(ref))))
 const trigger = (host: ResourceHost, id: string, ticketId?: string): Trigger => {
   const found = host.store.triggers.get(id)
   if (!found) throw new UserError('unknownTrigger')
@@ -136,12 +138,14 @@ const ROUTES: readonly Route[] = [
     const thread = host.store.threads.get(rest)
     const ticket = ticketId ? host.store.tickets.get(ticketId) : undefined
     // Worker Sessions may only read threads their own ticket subscribes to or follows.
-    if (!thread || (ticketId && !(thread.subscriptions.includes(ticketId) || ticket?.follows?.some(follow => follow.thread === rest)))) {
+    if (!thread || (ticketId && (!ticket || !visibleToWorker(ticket, thread.ref)
+      || !(thread.subscriptions.includes(ticketId) || ticket.follows?.some(follow => follow.thread === rest))))) {
       throw new Error('Unknown or inaccessible thread')
     }
     const { store } = host
     const { read: _read, tickets: ids, ...card } = threadCard(thread, threadTitle(store, thread))
-    const page = list(read, (offset, count) => store.read.threadPage(thread.key, offset, count).map(triggerLine))
+    const page = list(read, (offset, count) => store.read.threadPage(thread.key, offset, count)
+      .filter(item => !ticket || visibleToWorker(ticket, item)).map(triggerLine))
     // Worker sessions cannot inspect other tickets or decisions on a shared thread.
     if (ticketId) return { ...card, ...page }
     const tickets = ids.flatMap(id => { const found = store.tickets.get(id); return found ? [ticketCard(found)] : [] })
@@ -240,6 +244,21 @@ const ROUTES: readonly Route[] = [
     if (ticketId && ticketId !== id) throw new Error('Ticket does not belong to this worker')
     const ticket = host.store.tickets.get(id)
     if (!ticket) throw new UserError('unknownTicket')
+    // A legacy attachment can expose a private ID even when the full trigger is unreadable.
+    const visibleInputs = (count: number) => {
+      if (!ticketId) return ticket.inputs
+      const items: Ticket['inputs'] = []
+      // Include one extra visible entry for newestPage's continuation check.
+      for (let i = ticket.inputs.length - 1; i >= 0 && items.length <= count; i--) {
+        const input = ticket.inputs[i]!
+        if (input.kind === 'trigger' || input.kind === 'resumed') {
+          const source = host.store.triggers.get(input.triggerId)
+          if (!source || !visibleToWorker(ticket, source)) continue
+        }
+        items.push(input)
+      }
+      return items.reverse()
+    }
     if (section === undefined) {
       const running = runningAssignment(ticket) && workerSessionId(ticket.id)
       const retry = 'sessions' in host ? (host as MainResourceHost).sessions.modelRetry(running) : {}
@@ -250,21 +269,27 @@ const ROUTES: readonly Route[] = [
         ({ thread: key, ...context ? { context: true } : {}, ...bound.has(key) ? { bound: true } : {} })
       const threads = [...subscribed.map(thread => marked(thread.key, !!thread.context?.includes(id))),
         ...[...bound].filter(key => !subscribed.some(thread => thread.key === key)).map(key => marked(key, false))]
-      return { ...ticketDetails(ticket, threads, batchOf(host, ticket), !!ticketId), ...retry }
+      const visible = !ticketId ? threads : threads.filter(({ thread }) => {
+        const at = thread.indexOf(':')
+        return visibleToWorker(ticket, { source: thread.slice(0, at), id: thread.slice(at + 1) })
+      })
+      return { ...ticketDetails({ ...ticket, inputs: visibleInputs(INPUTS) }, visible, batchOf(host, ticket), !!ticketId), ...retry }
     }
     if (section === 'assignments' || section === 'inputs') {
       if (part !== undefined) throw new Error('Unknown context resource')
       const size = Math.min(read.limit ?? (section === 'assignments' ? ASSIGNMENTS : INPUTS), 50)
       const { items, next_offset } = section === 'assignments'
         ? newestPage(ticket.assignments, read.offset, size, item => assignmentLine(ticket, item), resource)
-        : newestPage(ticket.inputs, read.offset, size, input => inputLine(ticket, input, !!ticketId), resource)
+        : newestPage(visibleInputs(read.offset + size), read.offset, size, input => inputLine(ticket, input, !!ticketId), resource)
       return { items, next_offset: next_offset ?? null }
     }
     let body: string
     if (section === 'input' && part) {
       // Render the input on demand with its resolved source link, matching either its short key or full input ID.
       const input = ticket.inputs.find(item => key(item.id) === part || item.id === part)
-      const trigger = input?.kind === 'trigger' ? host.store.triggers.get(input.triggerId) : undefined
+      const linked = input?.kind === 'trigger' || input?.kind === 'resumed'
+      const trigger = linked ? host.store.triggers.get(input.triggerId) : undefined
+      if (ticketId && linked && (!trigger || !visibleToWorker(ticket, trigger))) throw new UserError('notReached')
       const card = trigger && input?.kind === 'trigger' ? triggerMessage(trigger, await host.sourceLink(trigger, signal), input.note) : undefined
       const message = input && inputMessage(input, card)
       if (message === undefined) throw new Error('Unknown ticket input')

@@ -33,7 +33,9 @@ export function changedPaths(before: unknown, after: unknown, path = ''): string
 /** Strips the latest report preview from a ticket card when the relay already carries or does not need the summary. */
 function brief(ticket: Ticket) {
   const { preview: _preview, ...card } = ticketCard(ticket)
-  return card
+  return ticket.mandate.actor?.source === 'direct'
+    ? { ...card, delivery: 'The client polls this ticket. No reply channel for the original request. Do not post its result elsewhere.' }
+    : card
 }
 /** Creates a one-off receipt notice with a unique `name` key so repeated occurrences of the same event are each delivered instead of coalescing. */
 export const receiptNotice = (value: Record<string, unknown>, summary: string): Notice => [key('receipt', randomUUID()), value, summary]

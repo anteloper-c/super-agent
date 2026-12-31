@@ -56,6 +56,11 @@ export class Assignments extends EnginePart {
     delete ticket.delivery
     this.repo.tickets.save(ticket)
   }
+  /** Retire only a confirmed foreign private head. It must not count as read, delivered, or new human work. */
+  rejectForeignInput(ticketId: string, assignmentId: string, inputId: string): boolean {
+    const ticket = this.running(ticketId, assignmentId)
+    return !!ticket && ticket.undelivered[0] === inputId && this.tickets.rejectForeignInput(ticket, inputId)
+  }
   /** Records when the worker's Session of an open ticket took `inputIds` into a step, from which its model reads them. */
   read(ticketId: string, inputIds: string[]): void {
     const ticket = this.require(ticketId)
@@ -112,8 +117,10 @@ export class Assignments extends EnginePart {
     if (assignment.state === 'ended') throw new UserError('assignmentEnded')
     const at = this.now()
     const previous = ticket.attention
+    // An older host could persist a retry with the prior assignment's question still on the ticket.
+    const current = !assignment.report && this.options.privateSource?.(ticket.mandate.actor.source) ? undefined : previous
     const ask = (question: string) => ({ id: key('attention', ticketId, question, at), question, ...(report.askedBy ? { triggerId: report.askedBy } : {}) })
-    const asked = report.question && report.question !== previous?.question ? ask(report.question) : previous
+    const asked = report.question && report.question !== current?.question ? ask(report.question) : current
     const attention = report.question === null || report.state === 'ready' ? undefined : asked
     if (attention) ticket.attention = attention
     else delete ticket.attention

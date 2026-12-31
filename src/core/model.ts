@@ -252,7 +252,7 @@ export type TicketInput =
   | { id: string; kind: 'reopen'; decisionId: string; at: string }
   /** A human's message on one of its Threads resumed the ended ticket under its unchanged Mandate. */
   | { id: string; kind: 'resumed'; triggerId: string; at: string }
-  | { id: string; kind: 'text'; text: string; at: string }
+  | { id: string; kind: 'text'; text: string; at: string; directSender?: string }
   /** A fact the main Session gave the ticket from other work: context, which asks for nothing and grants nothing. */
   | { id: string; kind: 'note'; text: string; at: string }
 
@@ -289,6 +289,8 @@ export interface Ticket {
   inputs: TicketInput[]
   /** Inputs not yet handed to a running assignment. */
   undelivered: string[]
+  /** Legacy private inputs refused before delivery. Keep only an audit reference, never the message or note. */
+  rejectedInputs?: { id: string; at: string; reason: 'foreignPrivateTrigger' }[]
   /**
    * Threads a Source made the ticket follow, such as its pull requests': a `ready` report ends the ticket only once
    * `followsDone` holds; the close that makes it hold ends the ticket with that outcome unless its work has not finished (see
@@ -349,5 +351,6 @@ export function readUntil(ticket: Pick<Ticket, 'assignments'>, progress = true):
 export function waitsForPerson(ticket: Ticket): boolean {
   const report = latestAssignment(ticket)?.report
   if (report?.state !== 'blocked' && report?.state !== 'failed') return false
-  return !ticket.inputs.some(input => input.kind === 'trigger' && input.human && !input.context && input.at > report.at)
+  return !ticket.inputs.some(input => (input.kind === 'text' && input.directSender ? input.at >= report.at
+    : input.kind === 'trigger' && input.human && !input.context && input.at > report.at))
 }

@@ -77,10 +77,28 @@ const Weak = z.enum(['inferred', 'ignore'])
 export const AdmissionRowSchema: z.ZodType<AdmissionRow> = z.object({ listedUnaddressed: Weak.optional(), unlistedAddressed: z.enum(['explicit', 'inferred', 'ignore']).optional(), unlistedUnaddressed: Weak.optional() }).strict()
 export const AdmissionTableSchema = z.record(z.string(), AdmissionRowSchema)
 export const SourcePolicySchema = z.object({ allowed: z.array(AllowedSchema).default([]), admission: AdmissionTableSchema.default({}) }).catchall(z.unknown())
+/** Namespaced client grants never alias the legacy identity. No admission overrides. */
+export const ClientId = z.string().regex(/^client-[a-z0-9][a-z0-9_-]{0,47}$/)
+export const DirectPolicySchema = z.strictObject({
+  allowed: z.array(z.strictObject({ id: z.union([z.literal('local'), ClientId]) })).max(65)
+    .refine(rows => new Set(rows.map(row => row.id)).size === rows.length, 'Duplicate client identity').default([]),
+  admission: z.strictObject({}).optional(),
+})
+export const privateSource = (source: string) => source === 'direct'
+/** A direct request has a private thread with the same ID as its sole Trigger. */
+export function visibleToWorker(ticket: Ticket, item: { source: string; id: string }): boolean {
+  return !privateSource(item.source) || (ticket.mandate.actor.source === item.source && ticket.origin.triggerId === item.id)
+}
 export type SourcePolicy = z.infer<typeof SourcePolicySchema>
+const sourcePolicies = z.record(z.string().regex(/^[a-z][a-z0-9-]*$/), SourcePolicySchema)
+// Check the raw identity before the shared schema trims strings. Reject invalid edits, but let a host
+// with an invalid historical grant start with that grant disabled so the operator can repair it.
+const policyParts = (stored: boolean) => z.looseObject({
+  direct: (stored ? DirectPolicySchema.catch({ allowed: [] }) : DirectPolicySchema).optional(),
+}).pipe(sourcePolicies).default({})
 export const PolicyConfigSchema = z.object({
   rules: z.array(RuleSchema).refine(rules => new Set(rules.map(rule => rule.id)).size === rules.length, 'Duplicate rule IDs').default(DEFAULT_RULES),
-  sources: z.record(z.string().regex(/^[a-z][a-z0-9-]*$/), SourcePolicySchema).default({}),
+  sources: policyParts(false),
 }).strict()
 export const EvalConfigSchema = z.object({
   mode: z.enum(['off', 'observe', 'auto']).default('observe'),
@@ -104,7 +122,7 @@ export const SourceInstanceSchema = z.object({ enabled: z.boolean().default(true
 export const SettingsSchema = z.object({
   paused: z.boolean().default(false),
   sources: z.record(z.string().regex(/^[a-z][a-z0-9-]*$/), SourceInstanceSchema).default({}),
-  policy: PolicyConfigSchema.default(() => PolicyConfigSchema.parse({})),
+  policy: PolicyConfigSchema.extend({ sources: policyParts(true) }).default(() => PolicyConfigSchema.parse({})),
   eval: EvalConfigSchema.default(() => EvalConfigSchema.parse({})),
   executor: ExecutorConfigSchema.default(() => ExecutorConfigSchema.parse({})),
 }).strict()
@@ -123,6 +141,10 @@ export function policyVersion(settings: Settings): string {
     ...(settings.sources.github?.config.commandsOnly === true ? { githubCommandsOnly: true } : {}) }))
 }
 export function allowedSender(settings: Settings, actor: ActorRef): z.infer<typeof AllowedSchema> | undefined {
+  if (actor.source === 'direct') {
+    const part = DirectPolicySchema.safeParse(settings.policy.sources.direct)
+    return part.success ? part.data.allowed.find(entry => entry.id === actor.id) : undefined
+  }
   return settings.policy.sources[actor.source]?.allowed.find(entry => sameName(entry.id, actor.id))
 }
 /** Look up `actor` in the Source's `bots` policy list (validated by the Source's kind), whose messages are admitted as inferred candidates at most. */
@@ -195,6 +217,8 @@ export function settingsPolicy(settings: Settings, sources: SourceScope): Policy
   return {
     version, paused: settings.paused, evalTimeoutMs: settings.eval.timeoutSeconds * 1000,
     gate(trigger: Trigger, thread, tickets) {
+      if (trigger.source === 'direct' && (!trigger.human || trigger.actor.source !== 'direct'
+        || !allowedSender(settings, trigger.actor))) return { admissible: false, reason: 'not_a_member' }
       if (!trigger.human) return machineGate(trigger)
       const allowed = allowedSender(settings, trigger.actor)
       const scope = listened(sources, trigger.source, trigger.meta)

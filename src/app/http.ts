@@ -1,10 +1,11 @@
-/** Loopback-only management HTTP routes with same-origin enforcement for the web panel. */
+/** Loopback-only routes for the management panel and authenticated local task clients. */
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { z } from 'zod'
 import { THREAD_FILTERS, TICKET_FILTERS, type Api, type ApiResponse, type RouteParams } from './api.ts'
 import { sourceSkills } from './context.ts'
+import { DirectError, type DirectTasks } from './direct-tasks.ts'
 import type { ModelCatalog } from '@deepseek-ai/dsh-api-session-controller/types'
 import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, builtInParts, defaultPrompts, savePrompts, type Prompts }
   from './prompts.ts'
@@ -30,6 +31,7 @@ import { decisionList, search, threadDetail, threadList } from './views/threads.
 import { executorLoad, ticketDetail, ticketList } from './views/tickets.ts'
 
 export interface HttpHost {
+  readonly direct?: DirectTasks | undefined
   readonly store: Store
   /** Feishu message links resolved since startup, used by search to match AppLink URLs. */
   readonly sourceLinks: Pick<TextCache, 'entries'>
@@ -235,14 +237,69 @@ function match(table: Routes, method: string, segments: string[]) {
   }
   return undefined
 }
+const TASKS = '/orchestrator/api/tasks'
+const V1 = '/api/v1'
+const page = z.strictObject({
+  offset: z.string().regex(/^\d{1,8}$/).transform(Number).optional(),
+  limit: z.string().regex(/^(?:[1-9]|[1-9]\d|100)$/).transform(Number).optional(),
+})
+
+/** Native clients share the loopback and origin checks. Never serialize arbitrary validation or host errors. */
+async function taskRequest(runtime: HttpHost, req: IncomingMessage, res: ServerResponse, url: URL, legacy = true): Promise<void> {
+  try {
+    const direct = runtime.direct
+    if (!direct || !(legacy ? direct.legacy : direct.v1)) throw new DirectError(404, 'disabled')
+    if (!legacy && url.pathname !== V1 + '/capabilities' && url.pathname !== V1 + '/tasks'
+      && !url.pathname.startsWith(V1 + '/tasks/')) throw new DirectError(404, 'unknown_operation')
+    const api = direct.session(req.headers.authorization, legacy)
+    const suffix = url.pathname.slice((legacy ? TASKS : V1 + '/tasks').length)
+    const listing = !legacy && url.pathname === V1 + '/tasks' && req.method === 'GET'
+    if (url.search && !listing) throw new DirectError(400, 'unexpected_query')
+    await runtime.ready
+    if (!legacy && url.pathname === V1 + '/capabilities') {
+      if (req.method !== 'GET') throw new DirectError(404, 'unknown_operation')
+      return json(res, 200, api.capabilities())
+    }
+    if (listing) {
+      const parsed = page.safeParse(Object.fromEntries(url.searchParams))
+      if (!parsed.success || new Set(url.searchParams.keys()).size !== url.searchParams.size) throw new DirectError(400, 'invalid_page')
+      return json(res, 200, api.list(parsed.data.offset ?? 0, parsed.data.limit ?? 25))
+    }
+    const match = /^\/([0-9a-f]{32})(?:\/(result|events|stop|messages|retry))?$/.exec(suffix)
+    const id = match?.[1], op = match?.[2]
+    if (req.method === 'POST' && (!suffix || (!legacy && id && (op === 'messages' || op === 'stop' || op === 'retry')))) {
+      if (req.headers['content-type']?.split(';')[0]?.trim().toLowerCase() !== 'application/json') throw new DirectError(415, 'json_required')
+      const task = id && (op === 'messages' || op === 'stop' || op === 'retry')
+        ? await api.update(id, op, () => readBody(req)) : await api.submit(() => readBody(req))
+      json(res, task.reused || id ? 200 : 201, task)
+    } else if (req.method === 'GET' && id && (!op || (!legacy && (op === 'events' || op === 'result')))) {
+      json(res, 200, api.get(id, op))
+    } else throw new DirectError(404, 'unknown_operation')
+  } catch (error) {
+    if (error instanceof DirectError) json(res, error.status, { error: error.message })
+    else if (error instanceof RouteError) json(res, 400, { error: 'invalid_body' })
+    else if (error instanceof UserError) json(res, 409, { error: 'invalid_state' })
+    else json(res, 500, { error: 'internal_error' })
+  }
+}
 export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
   if (ctx.webServer.host !== '127.0.0.1') throw new Error('Orchestrator management requires a loopback Web server')
   const table = routes(runtime)
   const disposers = [
+    ...runtime.direct?.v1 ? [ctx.webServer.register({ kind: 'prefix', path: V1, handler: async (req, res) => {
+      if (!sameOrigin(req, ctx.webServer.port)) return json(res, 403, { error: 'invalid_origin' })
+      let url: URL
+      try { url = new URL(req.url ?? '/', 'http://localhost') }
+      catch { return json(res, 400, { error: 'invalid_url' }) }
+      return taskRequest(runtime, req, res, url, false)
+    } })] : [],
     ctx.webServer.register({ kind: 'prefix', path: '/orchestrator', handler: async (req, res) => {
       const url = new URL(req.url ?? '/', 'http://localhost')
       if (!url.pathname.startsWith('/orchestrator/api/')) { res.writeHead(404); res.end(); return }
       if (!sameOrigin(req, ctx.webServer.port)) { json(res, 403, { error: 'Same-origin management request required' }); return }
+      if (url.pathname === TASKS || url.pathname.startsWith(`${TASKS}/`)) {
+        return taskRequest(runtime, req, res, url)
+      }
       try {
         await runtime.ready
         const route = match(table, req.method ?? 'GET', url.pathname.slice('/orchestrator/api/'.length).split('/'))
