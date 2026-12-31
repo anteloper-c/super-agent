@@ -24,7 +24,7 @@ class App : ApplicationContext {
    public int port {get;set;}
    public string pinsSha256 {get;set;}
    public bool legacy {get;set;}
-   public override string ToString(){return name+"  ·  "+id;}
+   public override string ToString(){return name;}
  }
  static readonly string Home=AppDomain.CurrentDomain.BaseDirectory;
  static Instance[] instances;
@@ -78,17 +78,163 @@ class App : ApplicationContext {
    var ptr=bmp.GetHicon();try{return (Icon)Icon.FromHandle(ptr).Clone();}finally{DestroyIcon(ptr);}
   }
  }
- static readonly Color Teal=Color.FromArgb(0,137,109),Amber=Color.FromArgb(202,124,5),Red=Color.FromArgb(191,61,57),Slate=Color.FromArgb(81,99,120),Blue=Color.FromArgb(0,112,95);
+ // Keep status colors quiet. The controls inherit neutral window and text colors.
+ static readonly Color Online=Color.FromArgb(65,103,92), Amber=Color.FromArgb(147,111,68),
+   Red=Color.FromArgb(160,66,64), Slate=Color.FromArgb(99,106,117), Blue=Color.FromArgb(60,79,105);
+ [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h,int key,ref int value,int size);
+ bool dark,themeReady,preview;
+ string preference="system";
+ long nextThemeCheck;
+ Color Paper,Ink,Muted,Line,Bg,Accent,OnAccent,Warning,Good;
+ ComboBox selector;
+ Label instanceName;
+ ContextMenuStrip menu;
+ ToolStripMenuItem appearance,language;
+ static readonly string LanguageFile=Path.Combine(Home,"language.txt");
+ static bool chinese;
+ static string L(string en,string zh){return chinese?zh:en;}
+ readonly Dictionary<string,string> labels=new Dictionary<string,string>{
+     {"Account","执行账号"},
+     {"Runtime","运行环境"},
+     {"Host PID","宿主 PID"},
+     {"Worker","执行 Agent"},
+     {"Orchestrator","调度 Agent"},
+     {"Subagent","协作 Agent"},
+     {"Running","运行中"},
+     {"Open tickets","未结束工单"},
+     {"Pending threads","待处理会话"},
+     {"Replies due","待发回执"},
+     {"Completed","已完成"},
+     {"Appearance","外观"},
+     {"Language","语言"},
+     {"Use system setting","跟随系统"},
+     {"Light","浅色"},
+     {"Dark","深色"},
+     {"Show panel","查看运行状态"},
+     {"Exit panel (keep service running)","退出托盘（不停止服务）"},
+     {"Shut down safely","安全停机"},
+     {"Open dashboard","打开管理页"},
+     {"Check again","重新检查"},
+     {"Start service","启动服务"},
+     {"Pause intake","暂停接单"},
+ };
+ readonly List<Action> translate=new List<Action>();
+ void BindLabel(string key,Action<string> set){
+   string zh;
+   if(labels.TryGetValue(key,out zh))translate.Add(()=>set(L(key,zh)));
+ }
+ void SetLanguage(bool zh){
+   chinese=zh;
+   win.SuspendLayout();
+   foreach(var apply in translate)apply();
+   selector.AccessibleName=L("Select instance","选择实例");
+   foreach(ToolStripMenuItem opt in language.DropDownItems)opt.Checked=(bool)opt.Tag==zh;
+   if(current!=null){orchestrator.Text=worker.Text=subagent.Text="";Refresh();}
+   win.ResumeLayout();
+ }
+ void AddLanguage(string label,bool zh){
+   var opt=new ToolStripMenuItem(label){Tag=zh};
+   opt.Click+=(s,e)=>{
+     SetLanguage(zh);
+     try{File.WriteAllText(LanguageFile,zh?"zh":"en");}
+     catch{Tip(L("Language changed for this session only.","语言已切换，本次设置未能保存。"));}
+   };
+   language.DropDownItems.Add(opt);
+ }
+ ToolStripSeparator commandsEnd;
+ readonly List<Control> onlineFields=new List<Control>();
+ readonly List<Label> subdued=new List<Label>(),dividers=new List<Label>(),cells=new List<Label>();
+ static readonly string ThemeFile=Path.Combine(Home,"appearance.txt");
+ static bool SystemDark(){
+   try{return Convert.ToInt32(Microsoft.Win32.Registry.GetValue(
+     @"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize","AppsUseLightTheme",1))==0;}
+   catch{return false;}
+ }
+ void TitleBar(){
+   if(!win.IsHandleCreated)return;
+   int value=dark?1:0;
+   try{if(DwmSetWindowAttribute(win.Handle,20,ref value,4)!=0)DwmSetWindowAttribute(win.Handle,19,ref value,4);}
+   catch(DllNotFoundException){}catch(EntryPointNotFoundException){}
+ }
+ sealed class MenuColors:ProfessionalColorTable {
+   readonly App app;
+   public MenuColors(App owner){app=owner;UseSystemColors=false;}
+   public override Color ToolStripDropDownBackground {get{return app.Paper;}}
+   public override Color MenuBorder {get{return app.Line;}}
+   public override Color MenuItemSelected {get{return app.Bg;}}
+   public override Color MenuItemBorder {get{return app.Line;}}
+   public override Color MenuItemSelectedGradientBegin {get{return app.Bg;}}
+   public override Color MenuItemSelectedGradientEnd {get{return app.Bg;}}
+   public override Color ImageMarginGradientBegin {get{return app.Paper;}}
+   public override Color ImageMarginGradientMiddle {get{return app.Paper;}}
+   public override Color ImageMarginGradientEnd {get{return app.Paper;}}
+   public override Color SeparatorDark {get{return app.Line;}}
+   public override Color SeparatorLight {get{return app.Paper;}}
+   public override Color CheckBackground {get{return app.Bg;}}
+ }
+ void PaintButton(Button b){
+   bool primary=b==start||b==pause;
+   b.BackColor=!b.Enabled?Bg:primary?Accent:Paper;
+   b.ForeColor=!b.Enabled?Muted:primary?OnAccent:b==stop?Warning:Ink;
+   b.FlatAppearance.BorderColor=!b.Enabled?Line:primary?Accent:Line;
+   b.FlatAppearance.MouseOverBackColor=primary?ControlPaint.Light(Accent,.10f):Bg;
+   b.FlatAppearance.MouseDownBackColor=primary?ControlPaint.Dark(Accent,.08f):Line;
+ }
+ void PaintBadge(){
+   badge.ForeColor=uncertain?Warning:valid?Good:Muted;
+ }
+ void ApplyTheme(){
+   bool useDark=preference=="dark"||(preference=="system"&&SystemDark());
+   if(themeReady&&useDark==dark)return;
+   dark=useDark;themeReady=true;
+   Paper=dark?Color.FromArgb(32,33,36):Color.FromArgb(252,252,252);
+   Ink=dark?Color.FromArgb(234,235,238):Color.FromArgb(37,39,44);
+   Muted=dark?Color.FromArgb(178,182,190):Color.FromArgb(94,99,109);
+   Line=dark?Color.FromArgb(68,71,77):Color.FromArgb(215,218,223);
+   Bg=dark?Color.FromArgb(44,46,50):Color.FromArgb(242,243,245);
+   Accent=dark?Color.FromArgb(167,187,213):Blue;
+   OnAccent=dark?Color.FromArgb(26,37,51):Color.White;
+   Warning=dark?Color.FromArgb(236,164,159):Red;
+   Good=dark?Color.FromArgb(160,195,180):Online;
+   win.BackColor=Paper;win.ForeColor=Ink;
+   foreach(Control c in win.Controls)if(c is Label)c.ForeColor=Ink;
+   foreach(var label in subdued)label.ForeColor=Muted;
+   foreach(var rule in dividers)rule.BackColor=Line;
+   foreach(var field in cells)field.BackColor=Bg;
+   selector.BackColor=Bg;selector.ForeColor=Ink;
+   foreach(var b in new[]{start,pause,panel,stop})PaintButton(b);
+   menu.Renderer=language.DropDown.Renderer=appearance.DropDown.Renderer=new ToolStripProfessionalRenderer(new MenuColors(this));
+   menu.ForeColor=language.DropDown.ForeColor=appearance.DropDown.ForeColor=Ink;
+   menu.BackColor=language.DropDown.BackColor=appearance.DropDown.BackColor=Paper;
+   PaintBadge();TitleBar();
+   win.Invalidate(true);
+ }
+ void SetAppearance(string choice){
+   preference=choice;
+   foreach(ToolStripMenuItem opt in appearance.DropDownItems)opt.Checked=(string)opt.Tag==choice;
+   ApplyTheme();
+ }
+ void AddAppearance(string label,string choice){
+   var opt=new ToolStripMenuItem(label){Tag=choice};
+   opt.Click+=(s,e)=>{
+     SetAppearance(choice);
+     try{File.WriteAllText(ThemeFile,choice);}
+     catch{Tip(L("Theme applied. This preference could not be saved.","外观已切换，本次设置未能保存。"));}
+   };
+   appearance.DropDownItems.Add(opt);
+ }
+
  [STAThread] static void Main(string[] args){
   var action=args.Length==0?"status":args[0];
   if(action=="icons"){
    foreach(string key in new[]{"start","stop","panel","status"}){
-    using(var i=Mark(key=="start"?Teal:key=="stop"?Red:key=="panel"?Blue:Slate,key))
+    using(var i=Mark(key=="start"?Online:key=="stop"?Red:key=="panel"?Blue:Slate,key))
     using(var file=File.Create(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,key+".ico")))i.Save(file);
    } return;
   }
+  try{chinese=File.ReadAllText(LanguageFile).Trim()=="zh";}catch(IOException){}catch(UnauthorizedAccessException){}
   try{LoadInstances();}
-  catch{MessageBox.Show("请检查程序目录下的 instances.json。实例标识、根目录和端口必须唯一。","Super-agent",MessageBoxButtons.OK,MessageBoxIcon.Warning);return;}
+  catch{MessageBox.Show(L("Check instances.json in the panel folder. Each instance needs a unique ID, root folder and port.","请检查 instances.json，每个实例需要唯一的标识、根目录和端口。"),"Super-agent",MessageBoxButtons.OK,MessageBoxIcon.Warning);return;}
   if(action=="preview" && args.Length==2){
     Application.EnableVisualStyles();Application.SetCompatibleTextRenderingDefault(false);
     var ui=new App("preview");ui.win.ShowInTaskbar=false;ui.win.Opacity=0;ui.win.Show();ui.win.PerformLayout();ui.win.Update();
@@ -113,8 +259,11 @@ class App : ApplicationContext {
  NotifyIcon tray=new NotifyIcon();
  System.Windows.Forms.Timer timer=new System.Windows.Forms.Timer();
  Form win=new Form();
- Label title, details, caption, badge, account, model, runtime;
- Label[] values=new Label[4];
+ Label title, hostPid, caption, badge, account, orchestrator, worker, runtime, subagent, subagentLabel;
+ readonly ToolTip roleHint=new ToolTip();
+ const int LeftKey=24, LeftValue=94, RightKey=218, RightValue=310;
+ static readonly string[] Metrics={"running","open","threads","waiting","ended"};
+ Label[] values=new Label[Metrics.Length];
  bool desktop;
  float scale=1f;
  Button start, stop, pause, panel;
@@ -130,85 +279,160 @@ class App : ApplicationContext {
    generation=startedLocal=stopSent=webSent=0;
    phase=last="";pid=0;live=valid=draining=held=starting=uncertain=desktop=webEnabled=false;
    endpoint.Text="127.0.0.1:"+current.port;
-   win.Text="Super-agent  ·  "+current.name;
+
    Refresh();
  }
  static Dictionary<string,object> Read(string path){return Json.Deserialize<Dictionary<string,object>>(File.ReadAllText(path));}
  static string Get(Dictionary<string,object> d,string k){return d!=null&&d.ContainsKey(k)?Convert.ToString(d[k]):"";}
  static long Num(Dictionary<string,object> d,string k){long n;long.TryParse(Get(d,k),out n);return n;}
- static readonly Color Ink=Color.FromArgb(24,39,56),Muted=Color.FromArgb(72,91,112),Line=Color.FromArgb(222,228,235),Bg=Color.FromArgb(245,248,251);
  int U(int a){return (int)Math.Round(a*scale);}
- Font FontAt(float size,bool bold){return new Font("Microsoft YaHei UI",size*scale,bold?FontStyle.Bold:FontStyle.Regular,GraphicsUnit.Pixel);}
- Label TextAt(string text,int x,int y,int w,int h,float size,Color color,bool bold){
-   var label=new Label{AutoSize=false,Text=text,Left=U(x),Top=U(y),Width=U(w),Height=U(h),Font=FontAt(size,bold),ForeColor=color,TextAlign=ContentAlignment.MiddleLeft,AutoEllipsis=true,UseMnemonic=false};
+ Font FontAt(float size,bool bold){return new Font("Segoe UI",size*scale,bold?FontStyle.Bold:FontStyle.Regular,GraphicsUnit.Pixel);}
+ Label TextAt(string text,int x,int y,int w,int h,float size,bool bold=false,bool muted=false){
+   var label=new Label{AutoSize=false,Text=text,Left=U(x),Top=U(y),Width=U(w),Height=U(h),Font=FontAt(size,bold),TextAlign=ContentAlignment.MiddleLeft,AutoEllipsis=true,UseMnemonic=false};
+   if(muted)subdued.Add(label);
    win.Controls.Add(label);return label;
  }
- void Rule(int x,int y,int w,int h){TextAt("",x,y,w,h,12,Ink,false).BackColor=Line;}
- Button ButtonAt(string name,int x,int width,Color color,bool primary,Action act){
-   var b=new Button{Text=name,Left=U(x),Top=U(386),Width=U(width),Height=U(44),FlatStyle=FlatStyle.Flat,UseVisualStyleBackColor=false,Cursor=Cursors.Hand,Font=FontAt(15,true)};
+ void Rule(int x,int y,int w,int h){dividers.Add(TextAt("",x,y,w,h,10));}
+ Button ButtonAt(string name,int x,int width,Action act){
+   var b=new Button{Text=name,Left=U(x),Width=U(width),Height=U(38),FlatStyle=FlatStyle.Flat,UseVisualStyleBackColor=false,Cursor=Cursors.Hand,Font=FontAt(14,false)};
    b.FlatAppearance.BorderSize=1;
-   Action paint=()=>{b.BackColor=!b.Enabled?Bg:primary?Blue:Color.White;b.ForeColor=!b.Enabled?Muted:primary?Color.White:color;b.FlatAppearance.BorderColor=!b.Enabled?Line:primary?Blue:color==Red?Color.FromArgb(221,175,175):Color.FromArgb(175,191,207);};
-   b.EnabledChanged+=(s,e)=>paint();paint();b.Click+=(s,e)=>act();win.Controls.Add(b);return b;
+   b.EnabledChanged+=(s,e)=>PaintButton(b);
+   b.Click+=(s,e)=>act();win.Controls.Add(b);return b;
  }
+ // An unknown heartbeat is never permission to start a second host.
+ void ActionLayout(){
+   bool single=instances.Length==1;
+   bool showPause=valid && phase!="disabled";
+   bool showWeb=valid && !draining && webEnabled;
+   bool showStop=valid && !draining;
+   bool showStart=!valid && (start.Enabled || starting);
+   bool retry=!valid && !starting && !start.Enabled;
+   win.SuspendLayout();
+   foreach(var c in onlineFields)c.Visible=valid;
+   start.Visible=showStart;pause.Visible=showPause;panel.Visible=showWeb;stop.Visible=showStop;
+   recheck.Visible=retry;
+   startItem.Visible=single && showStart;pauseItem.Visible=single && showPause;
+   panelItem.Visible=single && showWeb;stopItem.Visible=single && showStop;
+   commandsEnd.Visible=single && (showStart||showPause||showWeb||showStop);
+   start.Text=startItem.Text=starting?L("Starting…","正在启动…"):L("Start service","启动服务");
+   pause.Text=pauseItem.Text=draining?L("Cancel shutdown and resume intake","取消停机并恢复接单"):held?L("Resume intake","恢复接单"):L("Pause intake","暂停接单");
+   pause.Width=U(draining?285:144);
+   panel.Left=U(showPause?181:24);
+   subagent.Visible=subagentLabel.Visible=valid && subagent.Text.Length>0;
+   int row=valid?343:173;
+   runtime.Top=U(valid?263:123);
+   runtime.Width=U(valid?RightKey-LeftValue-8:482-LeftValue);
+   runtimeLabel.Top=runtime.Top;
+   foreach(var b in actionButtons)b.Top=U(row);
+   int height=U(row+60);
+   if(win.ClientSize.Height!=height){
+     win.ClientSize=new Size(U(506),height);
+     if(win.Visible){
+       var area=Screen.FromControl(win).WorkingArea;
+       if(win.Bottom>area.Bottom)win.Top=Math.Max(area.Top,area.Bottom-win.Height);
+     }
+   }
+   win.ResumeLayout();
+ }
+ Button recheck;
+ Button[] actionButtons;
+ Label runtimeLabel;
  App(string initial){
-  if(initial!="preview")foreach(var a in Actions)events[a]=new EventWaitHandle(false,EventResetMode.AutoReset,Id+a);
-  foreach(var c in new[]{Slate,Teal,Red,Amber})icons[c]=Mark(c,"status");
+  preview=initial=="preview";
+  if(!preview)foreach(var a in Actions)events[a]=new EventWaitHandle(false,EventResetMode.AutoReset,Id+a);
+  foreach(var c in new[]{Slate,Online,Red,Amber,Blue})icons[c]=Mark(c,"status");
   using(var screen=Graphics.FromHwnd(IntPtr.Zero))scale=screen.DpiX/96f;
   var area=Screen.PrimaryScreen.WorkingArea;
-  scale=Math.Min(scale, Math.Min((area.Width-24)/556f,(area.Height-90)/456f));
+  scale=Math.Min(scale,Math.Min((area.Width-24)/506f,(area.Height-90)/403f));
   scale=Math.Max(.85f,scale);
-  win.AutoScaleMode=AutoScaleMode.None;win.Text="Super-agent  总控面板";win.ClientSize=new Size(U(556),U(456));win.StartPosition=FormStartPosition.CenterScreen;win.FormBorderStyle=FormBorderStyle.FixedSingle;win.MaximizeBox=false;win.BackColor=Color.White;win.Icon=icons[Teal];
+  win.AutoScaleMode=AutoScaleMode.None;win.Text="Super-agent";win.ClientSize=new Size(U(506),U(233));
+  win.StartPosition=FormStartPosition.CenterScreen;win.FormBorderStyle=FormBorderStyle.FixedSingle;
+  win.MaximizeBox=false;win.Icon=icons[Blue];
+  win.HandleCreated+=(s,e)=>TitleBar();
   win.FormClosing+=(s,e)=>{if(!quitting&&e.CloseReason==CloseReason.UserClosing){e.Cancel=true;win.Hide();}};
-  var selector=new ComboBox{DropDownStyle=ComboBoxStyle.DropDownList,Left=U(26),Top=U(21),
-    Width=U(231),DropDownWidth=U(370),Font=FontAt(16,true),ForeColor=Ink};
-  selector.AccessibleName="选择实例";
+  instanceName=TextAt(instances[0].name,22,12,195,33,18,true);
+  instanceName.Visible=instances.Length==1;
+  selector=new ComboBox{DropDownStyle=ComboBoxStyle.DropDownList,Left=U(24),Top=U(15),
+    FlatStyle=FlatStyle.Flat,Width=U(186),DropDownWidth=U(330),Font=FontAt(15,true),Visible=instances.Length>1};
+  selector.AccessibleName="Select instance";
   selector.Items.AddRange(instances);
   selector.SelectedIndex=0;
   win.Controls.Add(selector);
-  endpoint=TextAt("",268,19,142,32,14,Muted,false);
-  badge=TextAt("",411,19,119,32,14,Teal,true);badge.TextAlign=ContentAlignment.MiddleCenter;
-  Rule(26,65,504,1);
-  title=TextAt("",24,80,503,42,26,Ink,true);
-  caption=TextAt("",26,125,505,30,14,Muted,false);
-  string[] names={"运行中","未结束工单","待发回执","已完成"};
-  for(int i=0;i<4;i++){
-    var name=TextAt(names[i],26+i*126,170,126,34,14,Muted,false);
-    values[i]=TextAt("—",26+i*126,204,126,43,25,Ink,true);
+  endpoint=TextAt("",218,13,150,32,13,false,true);
+  endpoint.TextAlign=ContentAlignment.MiddleRight;
+  badge=TextAt("",371,13,111,32,13);
+  badge.TextAlign=ContentAlignment.MiddleRight;
+  Rule(24,55,458,1);
+  title=TextAt("",22,66,460,32,21,true);
+  caption=TextAt("",24,98,458,23,13,false,true);
+  runtimeLabel=TextAt("Runtime",LeftKey,123,70,26,13,false,true);
+  runtime=TextAt("",LeftValue,123,142,26,14);
+  int firstField=win.Controls.Count;
+  string[] names={"Running","Open tickets","Pending threads","Replies due","Completed"};
+  int[] edges={24,101,194,307,392,482};
+  for(int i=0;i<names.Length;i++){
+    int x=edges[i],w=edges[i+1]-x;
+
+    var name=TextAt(names[i],x,139,w,28,13,false,true);
+    values[i]=TextAt("—",x,167,w,38,20,true);
     name.TextAlign=ContentAlignment.BottomCenter;values[i].TextAlign=ContentAlignment.MiddleCenter;
-    name.BackColor=values[i].BackColor=Bg;
-    if(i>0){Rule(26+i*126,184,1,49);win.Controls[win.Controls.Count-1].BringToFront();}
+    cells.Add(name);cells.Add(values[i]);
   }
-  TextAt("执行账号",26,263,89,28,14,Muted,false);
-  account=TextAt("",122,263,144,28,15,Ink,true);
-  TextAt("模型",280,263,64,28,14,Muted,false);
-  model=TextAt("",347,263,186,28,15,Ink,true);
-  TextAt("运行环境",26,294,89,28,14,Muted,false);
-  runtime=TextAt("",122,294,410,28,14,Ink,false);
-  details=TextAt("",26,327,504,28,14,Muted,false);
-  Rule(26,368,504,1);
-  start=ButtonAt("启动服务",26,108,Ink,true,()=>Do("start"));
-  pause=ButtonAt("暂停接单",146,112,Ink,false,()=>Do(held?"resume":"pause"));
-  stop=ButtonAt("安全停机",422,108,Red,false,()=>Do("stop"));
-  panel=ButtonAt("打开管理页",270,140,Ink,false,()=>Do("panel"));
-  var menu=new ContextMenuStrip();
-  menu.Items.Add("查看运行状态",null,(s,e)=>Show());
-  panelItem=(ToolStripMenuItem)menu.Items.Add("打开管理面板",null,(s,e)=>Do("panel"));
+  TextAt("Account",LeftKey,228,70,26,13,false,true);
+  account=TextAt("",LeftValue,228,RightKey-LeftValue-8,26,14);
+  TextAt("Host PID",LeftKey,298,70,26,13,false,true);
+  hostPid=TextAt("",LeftValue,298,RightKey-LeftValue-8,26,14);
+  TextAt("Orchestrator",RightKey,228,90,26,13,false,true);
+  orchestrator=TextAt("",RightValue,228,482-RightValue,26,14);
+  TextAt("Worker",RightKey,263,90,26,13,false,true);
+  worker=TextAt("",RightValue,263,482-RightValue,26,14);
+  subagentLabel=TextAt("Subagent",RightKey,298,90,26,13,false,true);
+  subagent=TextAt("",RightValue,298,482-RightValue,26,14);
+  for(int i=firstField;i<win.Controls.Count;i++)onlineFields.Add(win.Controls[i]);
+  start=ButtonAt("Start service",24,144,()=>Do("start"));
+  pause=ButtonAt("Pause intake",24,144,()=>Do(held?"resume":"pause"));
+  panel=ButtonAt("Open dashboard",181,144,()=>Do("panel"));
+  stop=ButtonAt("Shut down safely",338,144,()=>Do("stop"));
+  recheck=ButtonAt("Check again",24,144,()=>Refresh());
+  actionButtons=new[]{start,pause,panel,stop,recheck};
+  menu=new ContextMenuStrip();
+  menu.Items.Add("Show panel",null,(s,e)=>Show());
+  commandsEnd=new ToolStripSeparator();
+  menu.Items.Add(commandsEnd);
+  startItem=(ToolStripMenuItem)menu.Items.Add("Start service",null,(s,e)=>Do("start"));
+  pauseItem=(ToolStripMenuItem)menu.Items.Add("Pause intake",null,(s,e)=>Do(held?"resume":"pause"));
+  panelItem=(ToolStripMenuItem)menu.Items.Add("Open dashboard",null,(s,e)=>Do("panel"));
+  stopItem=(ToolStripMenuItem)menu.Items.Add("Shut down safely",null,(s,e)=>Do("stop"));
   menu.Items.Add(new ToolStripSeparator());
-  startItem=(ToolStripMenuItem)menu.Items.Add("启动服务",null,(s,e)=>Do("start"));
-  pauseItem=(ToolStripMenuItem)menu.Items.Add("暂停接单",null,(s,e)=>Do(held?"resume":"pause"));
-  stopItem=(ToolStripMenuItem)menu.Items.Add("安全停机",null,(s,e)=>Do("stop"));
-  menu.Items.Add(new ToolStripSeparator());
-  menu.Items.Add("退出托盘（不停止服务）",null,(s,e)=>{quitting=true;tray.Visible=false;win.Close();ExitThread();});
+  language=(ToolStripMenuItem)menu.Items.Add("Language");
+  AddLanguage("English",false);AddLanguage("简体中文",true);
+  appearance=(ToolStripMenuItem)menu.Items.Add("Appearance");
+  AddAppearance("Use system setting","system");AddAppearance("Light","light");AddAppearance("Dark","dark");
+  menu.Items.Add("Exit panel (keep service running)",null,(s,e)=>{quitting=true;tray.Visible=false;win.Close();ExitThread();});
+  try{
+    var saved=File.ReadAllText(ThemeFile).Trim();
+    if(saved=="light"||saved=="dark")preference=saved;
+  }catch(IOException){}catch(UnauthorizedAccessException){}
+  foreach(Control c in win.Controls)if(c!=instanceName && c!=selector)BindLabel(c.Text,value=>c.Text=value);
+  foreach(ToolStripItem item in menu.Items)BindLabel(item.Text,value=>item.Text=value);
+  foreach(ToolStripItem item in appearance.DropDownItems)BindLabel(item.Text,value=>item.Text=value);
+  SetLanguage(chinese);
+  SetAppearance(preference);
   selector.SelectedIndexChanged+=(s,e)=>SelectInstance((Instance)selector.SelectedItem);
   SelectInstance(instances[0]);
-  tray.ContextMenuStrip=menu;tray.MouseClick+=(s,e)=>{if(e.Button==MouseButtons.Left)Show();};if(initial=="preview"){Refresh();return;}
-  if(instances.Length>1){
-    // Require an explicit visible selection before controlling another host.
-    startItem.Visible=stopItem.Visible=pauseItem.Visible=panelItem.Visible=false;
-  }
+  tray.ContextMenuStrip=menu;
+  tray.MouseClick+=(s,e)=>{if(e.Button==MouseButtons.Left)Show();};
+  if(preview)return;
+  win.Activated+=(s,e)=>ApplyTheme();
+  menu.Opening+=(s,e)=>{ApplyTheme();Refresh();};
   tray.Visible=true;
-  timer.Interval=800;timer.Tick+=(s,e)=>{Refresh();foreach(var pair in events)if(pair.Value.WaitOne(0))Do(instances.Length>1?"status":pair.Key);};timer.Start();Refresh();Do(initial);
+  timer.Interval=800;timer.Tick+=(s,e)=>{
+    if(win.Visible && preference=="system" && Now>=nextThemeCheck){ApplyTheme();nextThemeCheck=Now+3200;}
+    Refresh();foreach(var pair in events)if(pair.Value.WaitOne(0))Do(instances.Length>1?"status":pair.Key);
+  };
+  timer.Start();Do(initial);
  }
+
  void Show(){win.Show();win.WindowState=FormWindowState.Normal;win.Activate();}
  void Tip(string msg){tray.ShowBalloonTip(4500,current.name,msg,ToolTipIcon.Info);}
  void Refresh(){
@@ -239,45 +463,92 @@ class App : ApplicationContext {
     uncertain=!valid && !starting && (live || (r!=null && reported!="exited"));
     phase=valid?Get(status,"phase"):starting?"opening":uncertain?"fault":"off";
     draining=phase=="draining";held=phase=="hold"||draining;
-    var color=phase=="ready"?Teal:phase=="off"?Slate:phase=="error"||phase=="fault"?Red:Amber;
-    string label=phase=="ready"?"正在接单":phase=="opening"?"正在启动":phase=="starting"?"等待 GitHub 轮询":phase=="off"?"服务已停止":phase=="draining"?"等待任务完成":phase=="hold"?"已暂停接单":phase=="disabled"?"接单已停用":phase=="error"?"组件需要检查":"需要检查启动状态";
-    tray.Icon=icons[color];tray.Text=current.id+" · "+label;title.ForeColor=Ink;
-    badge.Text=valid?"●  宿主在线":starting?"●  启动中":uncertain?"●  状态异常":File.Exists(Control+"hold")?"●  接单暂停":"●  已离线";
-    badge.ForeColor=valid?Color.FromArgb(0,101,77):uncertain?Red:Slate;
-    badge.BackColor=valid?Color.FromArgb(224,246,239):uncertain?Color.MistyRose:!starting&&File.Exists(Control+"hold")?Color.FromArgb(255,241,213):Bg;
+    RenderStatus(status,reported);
+   }catch{
+    valid=false;live=true;uncertain=true;starting=false;title.Text=L("Status unavailable","状态暂不可用");
+    foreach(var value in values)value.Text="—";
+    account.Text=orchestrator.Text=worker.Text=runtime.Text=hostPid.Text="—";
+    subagent.Text="";
+    caption.Text=L("Check the control folder, launch manifest and host status.","请检查所选实例的控制目录、启动清单和宿主状态。");
+    badge.Text=L("●  Unknown","●  状态未知");PaintBadge();tray.Text=TrayLabel(L("Unknown","状态未知"));
+    start.Enabled=stop.Enabled=pause.Enabled=panel.Enabled=false;
+    startItem.Enabled=stopItem.Enabled=pauseItem.Enabled=panelItem.Enabled=false;
+    title.ForeColor=Warning;tray.Icon=icons[Red];ActionLayout();
+   }
+ }
+ string TrayLabel(string state){
+   string name=current.name.Length>38?current.name.Substring(0,37)+"…":current.name;
+   return name+" · "+state;
+ }
+ static string DshRole(string value){
+   var id=value.Trim();
+   return id==""?"DSH":"DSH · "+(id=="deepseek-flash"?"DeepSeek Flash":id);
+ }
+ static string SubagentNames(Dictionary<string,object> status){
+   object value;
+   if(status==null || !status.TryGetValue("activeDshSubagents",out value))return "";
+   var models=value as System.Collections.IList;
+   if(models==null)return "";
+   var counts=new Dictionary<string,int>();
+   foreach(var entry in models){
+     if(!(entry is string))continue;
+     var name=DshRole((string)entry);
+     int count;counts.TryGetValue(name,out count);counts[name]=count+1;
+   }
+   var names=new List<string>();
+   foreach(var pair in counts)names.Add(pair.Key+(pair.Value>1?" × "+pair.Value:""));
+   names.Sort(StringComparer.Ordinal);
+   return String.Join(", ",names);
+ }
+ void RoleText(Label label,string text){
+   if(label.Text==text)return;
+   label.Text=text;
+   roleHint.SetToolTip(label,text=="DSH"?L("Model not reported","未上报模型"):text);
+ }
+ void RenderStatus(Dictionary<string,object> status,string reported){
+    var color=phase=="ready"?Online:phase=="off"?Slate:phase=="error"||phase=="fault"?Red:Amber;
+    string label=phase=="ready"?L("Accepting tasks","正在接单"):phase=="opening"?L("Starting service","正在启动"):phase=="starting"?L("Waiting for GitHub","等待 GitHub 轮询"):phase=="off"?L("Service stopped","服务已停止"):phase=="draining"?L("Shutting down","等待任务完成"):phase=="hold"?L("Intake paused","已暂停接单"):phase=="disabled"?L("Intake disabled","接单已停用"):phase=="error"?L("Service issue","组件需要检查"):L("Check startup","需要检查启动状态");
+    tray.Icon=icons[color];tray.Text=TrayLabel(label);title.ForeColor=uncertain?Warning:Ink;
+    badge.Text=valid?L("●  Online","●  服务在线"):starting?L("●  Starting","●  启动中"):uncertain?L("●  Check status","●  状态异常"):L("●  Offline","●  离线");
+    PaintBadge();
     if(title.Text!=label)title.Text=label;
-    string[] metric={"running","open","waiting","ended"};
-    for(int i=0;i<4;i++)values[i].Text=valid?Num(status,metric[i]).ToString():"—";
+    for(int i=0;i<Metrics.Length;i++)
+      values[i].Text=valid && status.ContainsKey(Metrics[i])?Num(status,Metrics[i]).ToString():"—";
     account.Text=valid?Get(status,"agent"):"—";
-    var modelId=Get(status,"model");
-    model.Text=valid?(modelId=="deepseek-flash"?"DeepSeek Flash":modelId):"—";
-    runtime.Text=valid?(desktop?"桌面客户端 CLI":"独立 CLI")+"     PID "+pid:"Windows 本机    ·    手动启动";
-    details.Text=valid?"待处理线程  "+Num(status,"threads")+"       后台操作  "+(Get(status,"effects")=="True"?"有":"无")+"       端口  "+current.port:"DSH profile    "+current.profile;
-    caption.Text=draining?"等待工单和回执完成，恢复接单可取消停机。":valid&&Get(status,"review")=="True"?"停机受阻，请在 Web 面板检查未完成工单和待发回执。":uncertain?"请检查实例 review 目录内的 host-status.json。":phase=="off"?(File.Exists(Control+"hold")?"启动后仍暂停接单，确认服务正常后可手动恢复。":"关闭窗口只隐藏到托盘。停止服务请选择安全停机。"):held?"不接收新指令，已接工单仍可执行和回帖。":phase=="ready"?"按当前实例的来源、触发规则和发令名单接单。":phase=="error"?"请在 Web 面板查看异常组件。":"请等待宿主和 GitHub 连接就绪。";
+    // Old supervisors only publish the Worker model. Never copy it to the other role.
+    RoleText(orchestrator,valid?DshRole(Get(status,"orchestratorModel")):"—");
+    RoleText(worker,valid?DshRole(Get(status,"model")):"—");
+    RoleText(subagent,valid?SubagentNames(status):"");
+    runtime.Text=valid?(desktop?L("DSH Desktop CLI","DSH 桌面版 CLI"):L("DSH CLI","DSH 独立 CLI")):L("Windows  ·  Manual start","Windows · 手动启动");
+    hostPid.Text=valid?pid.ToString():"—";
+    caption.Text=draining&&Get(status,"effects")=="True"?L("Waiting for background operations to finish before shutdown.","正在等待后台操作完成，服务将自动停止。"):
+      draining?L("The service will stop once tasks and replies are complete.","工单和回执处理完毕后，服务将自动停止。"):
+      valid&&Get(status,"review")=="True"?L("Shutdown blocked. Check open tickets and replies in the dashboard.","停机受阻，请在管理页检查未完成工单和待发回执。"):
+      uncertain?L("Check host-status.json in the instance’s review folder.","请检查实例 review 目录内的 host-status.json。"):
+      phase=="off"?L("Start the service, then resume intake when ready.","启动后保持暂停，确认服务正常后可恢复接单。"):
+      starting?L("Waiting for the service to become ready.","正在等待服务就绪，请稍候。"):
+      held?L("Existing tasks and replies continue. New tasks are on hold.","暂停接收新指令，已接工单仍可执行和回帖。"):
+      phase=="ready"?L("Listening for requests from authorized senders.","按当前实例的来源、触发规则和发令名单接单。"):
+      phase=="disabled"?L("Check intake settings in the dashboard.","请在管理页检查接单设置。"):
+      phase=="error"?L("Open the dashboard to check the affected component.","请在管理页查看异常组件。"):L("Waiting for the host and GitHub connection.","请等待宿主和 GitHub 连接就绪。");
     if(!current.legacy && reported=="failed-preflight")
-      caption.Text="启动前检查未通过，请核对实例清单、文件版本和目录。";
+      caption.Text=L("Check the launch manifest, file versions and instance folders.","启动前检查未通过，请核对实例清单、文件版本和目录。");
     start.Enabled=startItem.Enabled=!live&&!starting&&(!uncertain||reported=="failed-preflight");
     webEnabled=valid&&desktop&&Get(status,"webState")!="";
     if(webSent>0 && (!valid || generation>webSent))webSent=0;
     if(webSent>0){
       var state=Num(status,"webAt")==webSent?Get(status,"webState"):"";
-      if(state=="sent"){webSent=0;Tip("已交给默认浏览器，请在浏览器中查看管理页。");}
-      else if(state=="failed"||Now-webSent>23000){webSent=0;Tip("管理页未能打开，请检查默认浏览器和宿主状态。");}
-      else caption.Text="正在通过本机 DSH 登录入口打开管理页…";
+      if(state=="sent"){webSent=0;Tip(L("Dashboard request sent to your default browser.","已交给默认浏览器，请在浏览器中查看管理页。"));}
+      else if(state=="failed"||Now-webSent>23000){webSent=0;Tip(L("Could not open the dashboard. Check your browser and host status.","管理页未能打开，请检查默认浏览器和宿主状态。"));}
+      else caption.Text=L("Opening the dashboard through local DSH sign-in…","正在通过本机 DSH 登录入口打开管理页…");
     }
     panel.Enabled=panelItem.Enabled=webEnabled&&!draining&&webSent==0;
     stop.Enabled=stopItem.Enabled=valid&&!draining;
     pause.Enabled=pauseItem.Enabled=valid&&phase!="disabled";
-    pause.Text=pauseItem.Text=held?"恢复接单":"暂停接单";
-    if(stopSent>0&&!live&&!starting&&phase=="off"){Tip("宿主已退出。");stopSent=0;}
-    if(last!=phase&&last!=""&&(phase=="fault"||phase=="error"||phase=="ready"))Tip(label);
+    ActionLayout();
+    if(stopSent>0&&!live&&!starting&&phase=="off"){Tip(L("The service has stopped.","宿主已退出。"));stopSent=0;}
+    if(!preview&&last!=phase&&last!=""&&(phase=="fault"||phase=="error"||phase=="ready"))Tip(label);
     last=phase;
-  }catch{valid=false;live=true;uncertain=true;title.Text="状态暂不可用";
-    foreach(var value in values)value.Text="—";
-    account.Text=model.Text=runtime.Text=details.Text="—";
-    caption.Text="请检查所选实例的控制目录、启动清单和宿主状态。";
-    badge.Text="●  状态未知";badge.ForeColor=Red;badge.BackColor=Color.MistyRose;tray.Text=current.id+" · 状态未知";
-    start.Enabled=stop.Enabled=pause.Enabled=panel.Enabled=false;startItem.Enabled=stopItem.Enabled=pauseItem.Enabled=panelItem.Enabled=false;title.ForeColor=Red;tray.Icon=icons[Red];}
  }
  DateTime bootTime;
  void Do(string action){
@@ -296,10 +567,10 @@ class App : ApplicationContext {
      var info=new ProcessStartInfo(current.pwsh,args){UseShellExecute=false,CreateNoWindow=true,WindowStyle=ProcessWindowStyle.Hidden,WorkingDirectory=current.legacy?Path.Combine(Root,"home"):Root};
      using(var started=Process.Start(info)){} startedLocal=Now;Refresh();Show();return;
    }
-   if(valid && (pid!=seenPid || generation!=seenGeneration)){Show();Tip("宿主已切换，请确认状态后重试。");return;}
-   if(!valid){Show();Tip(live?"尚未收到有效心跳，未强制结束任何进程。":"服务未启动。");return;}
+   if(valid && (pid!=seenPid || generation!=seenGeneration)){Show();Tip(L("The host changed. Check the current status and try again.","宿主已切换，请确认状态后重试。"));return;}
+   if(!valid){Show();Tip(live?L("No current heartbeat. The host was left running.","尚未收到有效心跳，宿主状态未知。"):L("The service is not running.","服务未启动。"));return;}
    if(action=="panel"){
-     if(draining||!webEnabled){Show();Tip("当前宿主尚未就绪，暂时无法打开管理页。");return;}
+     if(draining||!webEnabled){Show();Tip(L("The host is not ready to open the dashboard.","当前宿主尚未就绪，暂时无法打开管理页。"));return;}
      string target=Control+"web-request.json";
      string part=Control+"web-"+Guid.NewGuid().ToString("N")+".tmp";
      long when=Now;
@@ -315,9 +586,9 @@ class App : ApplicationContext {
      string req=Control+"request.json";
      if(File.Exists(req))File.Replace(temp,req,null);else File.Move(temp,req);
      if(action=="stop")stopSent=Now;else if(action=="resume")stopSent=0;
-     Show();caption.Text="操作已提交，正在等待宿主确认。";
+     Show();caption.Text=L("Request sent. Waiting for the host to confirm.","操作已提交，正在等待宿主确认。");
    }
-  }catch{Show();Tip("操作没有完成，请检查启动条件和管理文件。");}
+  }catch{Show();Tip(L("Action failed. Check startup requirements and control files.","操作没有完成，请检查启动条件和管理文件。"));}
  }
- protected override void ExitThreadCore(){timer.Stop();tray.Visible=false;tray.Dispose();foreach(var ev in events.Values)ev.Dispose();foreach(var icon in icons.Values)icon.Dispose();base.ExitThreadCore();}
+ protected override void ExitThreadCore(){timer.Stop();roleHint.Dispose();tray.Visible=false;tray.Dispose();foreach(var ev in events.Values)ev.Dispose();foreach(var icon in icons.Values)icon.Dispose();base.ExitThreadCore();}
 }

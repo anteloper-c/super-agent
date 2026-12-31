@@ -149,9 +149,31 @@ the absolute path of a legacy Node host. Keep the original path link intact.
 Do not run two panels for the same instance. To roll back the panel, exit
 its tray process and open the previous panel without changing the data root.
 
+### Reading the panel
+
+**Account** is the GitHub execution account. Select **Language** in the tray menu
+to switch between English (default) and Simplified Chinese. This changes only
+the desktop UI. The choice is saved locally in language.txt.
+
+| Role | What the panel shows |
+| --- | --- |
+| Orchestrator | DSH and the configured assessment model (`eval.model`) for routing requests. |
+| Worker | DSH and the configured execution model (`executor.model`) for ticket work. |
+| Subagent | Running, locally registered DSH child agents of workers, including nested children. |
+
+A role without a reported model shows only DSH. Existing sessions may have
+their own model selections. The Subagent row is hidden when no running child
+is reported. External executions without local DSH sessions are not inferred
+from installed tools. Older hosts report only the Worker model.
+
+**Runtime** identifies the desktop-bundled or standalone DSH CLI. **Host PID**
+belongs to the service process. **Pending threads** counts conversations with
+input waiting for processing or evaluation. Use **Appearance** in the tray
+menu to follow Windows or choose a light or dark theme.
+
 ### Opening the local management page
 
-Use **打开管理页** in the running Windows panel, including after a browser
+Use **Open dashboard** in the running Windows panel, including after a browser
 session expires. A direct request to the bare loopback URL without a valid
 cookie can return HTTP 401. Keep DSH's native token provider enabled.
 The panel uses a separate local request file containing the host PID,
