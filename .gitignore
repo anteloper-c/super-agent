@@ -3,3 +3,5 @@ lib/
 .artifacts/
 .env
 coverage/
+/windows/instances.json
+/windows/host-pins.json

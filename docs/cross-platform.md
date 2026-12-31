@@ -34,6 +34,6 @@
 - 新增排除项使用 `githubExcludedThreads: ["example/project#42"]`。默认列表为空，不内置任何仓库或编号。Flinro 迁移前必须合并[实例排除项](../examples/flinro.cordis.patch.yml)，保持旧 Assignment 与新库隔离。
 - 飞书需启用 `dsh-superagent-feishu` 插件，配置仅机器人身份的 `lark-cli`、指定群的 `chatId`、接收模式及发令者 `open_id`。建议先限指定群 @机器人，显式关闭私聊及其他群。已有工单可能接收跟进，机器人可向原会话回复。GitHub 仓库和执行账号仍是宿主初始化的前提。
 - 默认分支 CI 需要在观察模式启用 `observeCi`，首轮建立基线。后续状态变化是否派单由策略决定。
-- 两个平台共用 DSH 调度和 Worker。Windows 使用原生可执行文件和 Worker 启动器，Linux 使用 POSIX 环境。桌面托盘和本机的 Web 登录按钮仍是 Flinro 专用示例，不属于通用实例的必需组件。
+- 两个平台共用 DSH 调度和 Worker。Windows 使用原生可执行文件和 Worker 启动器，Linux 使用 POSIX 环境。Windows 可通过[桌面总控面板](windows-desktop.md)选择独立实例，旧 Flinro 入口需显式选择兼容模式。
 - 使用桌面 Web 时需保留 `api-remotes`，它为已认证页面提供本机接口。外部远程连接 `remote-connection` 可保持禁用。不要通过关闭认证解决页面加载问题。
 - 本分支的本地验证覆盖配置与触发单元测试、类型检查和构建。Linux 原生启动、真实工单、收发及历史恢复未做端到端验收。

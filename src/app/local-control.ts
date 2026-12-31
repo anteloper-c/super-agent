@@ -3,15 +3,15 @@ import type { Runtime } from './runtime.ts'
 import type { Context } from '@deepseek-ai/cordis'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
+import { controlTarget, localOrigin } from './control-target.ts'
 import { workerSessionId } from '../executor/dsh.ts'
 
 // Request DSH's authenticated entry in the owner process. The panel never gets
 // the URL. It can request only the fixed local page, not an arbitrary target.
 type WebEntry = { label: string; url: string; open?: boolean }
 export function localWebEntry(ctx: Context): string {
-  const origin = 'http://127.0.0.1:13080'
-  if (ctx.webServer.host !== '127.0.0.1' || ctx.webServer.port !== 13080) throw new Error('Unexpected local host')
+  const origin = localOrigin(target, ctx.webServer.host, ctx.webServer.port)
   const entries: WebEntry[] = []
   // The desktop event is absent from the standalone development types.
   const host = ctx as unknown as {
@@ -58,20 +58,29 @@ function openLocalWeb(ctx: Context, signal: AbortSignal): Promise<boolean> {
   })
 }
 
-// Only this local profile opts in. The browser request contains no URL or command.
-const webFileName = 'web-request.json'
-const root = 'D:\\Projects\\Super-agent-Instance\\control'
-const active = process.platform === 'win32' && process.env.FLINRO_CONTROL === root
+// Paths and port come from the trusted supervisor, never from a control request.
+const target = controlTarget(process.platform, process.env)
+const root = target?.directory ?? ''
+const active = !!target
 const hold = join(root, 'hold')
 const request = join(root, 'request.json')
-const webFile = join(root, webFileName)
+const webFile = join(root, 'web-request.json')
 const status = join(root, 'status.json')
 let draining = false
 let paused = active && existsSync(hold)
 export const intakeHeld = () => active && (draining || paused)
 
+export function assertControlHost(ctx: Context, stateDir: string) {
+  if (!target?.id) return
+  localOrigin(target, ctx.webServer.host, ctx.webServer.port)
+  if (resolve(stateDir).toLowerCase() !== resolve(root, '..', 'state').toLowerCase()) {
+    throw new Error('Local control and state directories belong to different instances')
+  }
+}
+
 export function localControl(ctx: Context, runtime: Runtime): void {
-  if (!active) return
+  if (!target) return
+  const { id: instance, port } = target
   const { store } = runtime
   let idleSince = 0
   let requestedAt = 0
@@ -84,7 +93,7 @@ export function localControl(ctx: Context, runtime: Runtime): void {
     const raw = readFileSync(webFile, 'utf8')
     unlinkSync(webFile)
     const req = JSON.parse(raw)
-    if (req.action !== 'panel' || req.pid !== process.pid || req.started !== started ||
+    if ((instance && req.instance !== instance) || req.action !== 'panel' || req.pid !== process.pid || req.started !== started ||
         !Number.isSafeInteger(req.at) || req.at <= webAt || Math.abs(now - req.at) > 15000 ||
         webState === 'opening' || draining) return
     webAt = req.at
@@ -99,7 +108,8 @@ export function localControl(ctx: Context, runtime: Runtime): void {
       const now = Date.now()
       if (existsSync(request)) {
         const cmd = JSON.parse(readFileSync(request, 'utf8'))
-        if (cmd.pid === process.pid && cmd.started === started && Math.abs(now - cmd.at) < 30000) {
+        if ((!instance || cmd.instance === instance) && cmd.pid === process.pid && cmd.started === started &&
+            Number.isSafeInteger(cmd.at) && Math.abs(now - cmd.at) < 30000) {
           if (cmd.action === 'pause') {
             writeFileSync(hold, 'manual')
             paused = true
@@ -143,7 +153,7 @@ export function localControl(ctx: Context, runtime: Runtime): void {
       const phase = draining ? 'draining' : paused ? 'hold' : settings.paused || !github?.enabled ? 'disabled'
         : health.runtime?.state !== 'ready' || Object.values(health).some(h => h.state === 'error') ? 'error'
         : health.github?.state === 'ready' ? 'ready' : 'starting'
-      const data = { pid: process.pid, started, at: now, phase, webAt, webState, github:health.github?.state ?? 'unknown',
+      const data = { instance, port, pid: process.pid, started, at: now, phase, webAt, webState, github:health.github?.state ?? 'unknown',
         agent:runtime.configured() ? runtime.deployment.github.login : '', model:settings.executor.model?.model ?? '',
         running, open, ended:tickets.length-open, busy, threads, waiting, effects, agentBusy, review:paused && existsSync(hold) && readFileSync(hold,'utf8').trim() === 'needs-review' }
       writeFileSync(status + '.tmp', JSON.stringify(data))

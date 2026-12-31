@@ -33,10 +33,9 @@ reported loader tree diagnostics for built-in and Super-agent presets.
   Do not copy an old database or marker. A fresh store has no previous deduplication history.
   Restarts of the same v2 profile resume work, evaluations and pending deliveries.
   Keep the state directory, repository and intake rules together.
-- The Windows local control integration is opt-in. It requires FLINRO_CONTROL
-  to equal the directory specified in src/app/local-control.ts. A persistent
-  hold file there suspends new intake. A pause does not cancel work or replies
-  already in progress. Preserve authenticated loopback-only Web access.
+- Windows local control is opt-in. The supervisor supplies the instance ID,
+  control directory and Web port. A hold file blocks new intake. Existing tasks
+  and replies may continue. Keep authenticated loopback-only Web access.
 - GitHub uses stream baselines, cursors and event IDs. New comments and edits
   on old threads can qualify. Configure optional `githubExcludedThreads`
   before first start. For Flinro, merge [the required exclusion](../examples/flinro.cordis.patch.yml)
@@ -71,14 +70,14 @@ manage this host. Keep the descriptor staged until the controller can check
 the exact path, process generation, PID and a current application heartbeat.
 
 
-## Flinro control panel on Windows
+## Windows multi-instance panel
 
-The panel in windows/Manager.cs is for the local Flinro installation. It
-expects an instance root one directory above its executable, a matching
-Flinro-Host.ps1 in that root, and the installed PowerShell 7 runtime. Review
-the executable paths and display labels before using it on another machine.
-The authenticated Web panel listens on 127.0.0.1:13080. Local account data,
-profile files and the machine-specific process factory stay outside this repo.
+Use one copy of SuperAgent.exe with a local instances.json next to it. Each row
+in [the example registry](../windows/instances.example.json) identifies an
+independently provisioned host. The selector changes the visible instance.
+Selecting a row and opening the panel do not start a service. With multiple
+instances the tray and command-line shortcuts open the panel instead of
+controlling a previously selected service. Use the visible buttons to act.
 
 Build from the repository root with Windows .NET Framework 4.8. Pass
 /win32icon with the existing status icon if desired.
@@ -86,8 +85,9 @@ Build from the repository root with Windows .NET Framework 4.8. Pass
     $csc = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
     & $csc /nologo /target:winexe /optimize+ /codepage:65001 /r:System.Web.Extensions.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll /win32manifest:windows\Manager.manifest /out:SuperAgent.exe windows\Manager.cs
 
-Place the resulting executable in the instance scripts directory. Keep one
-desktop shortcut to SuperAgent.exe with the argument status. The status view
+Keep the executable, windows/SuperAgent-Host.ps1, windows/DesktopCli.ps1 and
+instances.json together in an operator-controlled directory outside the repo.
+Use one desktop shortcut to SuperAgent.exe with the argument status. The status view
 never starts a host. The preview argument followed by a PNG output path
 renders a view and exits without registering control events. Treat rendered
 screenshots as private when connected to a live instance.
@@ -99,6 +99,55 @@ marker on each manual start when it is absent. Resume is a separate action.
 Closing the window hides the manager. Use safe shutdown to drain work before
 stopping the host. Leaving the tray alone does not stop the host.
 
+
+### Provisioning a new instance
+
+1. Use a unique id (lowercase ASCII letters, digits and hyphens, 1–40 characters),
+   display name, local absolute root without a trailing slash, DSH profile and
+   loopback port (1024–65535). Use trusted absolute desktopRoot and pwsh paths
+   (PowerShell 7.2+). Each root must have separate control, review, home, state,
+   work and dsh-home directories. Do not use aliases to share a directory.
+   Keep one GitHub repository per instance. Do not run two consumers for the
+   same repository.
+2. Separately provision the reviewed bundle and authenticated DSH profile in
+   dsh-home\profiles\<profile>. Configure stateDir as <root>\state and the Web
+   listener as 127.0.0.1 on the registered port. The supervisor sets DSH_HOME
+   and passes only the selected profile to the desktop CLI. It does not install
+   dependencies, create credentials or reuse a different process factory.
+   Provision model, Git and Worker access separately. Keep sources disabled.
+3. Prepare a trusted local host-pins.json in the instance root. Use the matching
+   id, root, profile and numeric port. The cli field is the SHA-256 of
+   DesktopCli.ps1. The desktop object has the three desktop hashes Exe, Asar
+   and Cmd described above. The files object maps these exact paths relative
+   to the profile directory to reviewed SHA-256 values (escape backslashes
+   in JSON).
+
+       package.json
+       cordis.yml
+       cordis.patch.yml
+       node_modules\dsh-superagent\package.json
+       node_modules\dsh-superagent\lib\index.js
+       node_modules\dsh-superagent\lib\worker-shim.exe
+
+   Set pinsSha256 in the registry to the reviewed SHA-256 of host-pins.json.
+   Placeholder values intentionally fail validation. Protect the registry,
+   supervisor scripts and instance directories as trusted local files.
+4. Restart the panel after registry changes. The supervisor creates a hold marker
+   and passes SUPERAGENT_INSTANCE_ID, SUPERAGENT_CONTROL and SUPERAGENT_WEB_PORT
+   into the selected host. The plugin checks the state path and loopback binding
+   before creating its Runtime. Startup, authenticated login, Worker execution
+   and receipt delivery require separate deployment acceptance.
+
+### Legacy supervisor compatibility
+
+To manage the existing Flinro installation without moving it, add a row with
+legacy set to true, the original root D:\Projects\Super-agent-Instance, port
+13080, actual profile, executable locations, id and display name. Omit
+pinsSha256 for this row. The panel uses the existing Flinro-Host.ps1 with
+its original integrity checks and FLINRO_CONTROL. The optional node field is
+the absolute path of a legacy Node host. Keep the original path link intact.
+Do not run two panels for the same instance. To roll back the panel, exit
+its tray process and open the previous panel without changing the data root.
 
 ### Opening the local management page
 

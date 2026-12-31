@@ -10,9 +10,59 @@ using System.Web.Script.Serialization;
 using System.Collections.Generic;
 using System.Text;
 
+using System.Text.RegularExpressions;
+
 class App : ApplicationContext {
- static readonly string Root=Directory.GetParent(AppDomain.CurrentDomain.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar)).FullName;
- const string Id="Local\\Flinro_37bd3d85_";
+ public sealed class Instance {
+   public string id {get;set;}
+   public string name {get;set;}
+   public string root {get;set;}
+   public string desktopRoot {get;set;}
+   public string pwsh {get;set;}
+   public string profile {get;set;}
+   public string node {get;set;}
+   public int port {get;set;}
+   public string pinsSha256 {get;set;}
+   public bool legacy {get;set;}
+   public override string ToString(){return name+"  ·  "+id;}
+ }
+ static readonly string Home=AppDomain.CurrentDomain.BaseDirectory;
+ static Instance[] instances;
+ static string Id,registryHash;
+ Instance current;
+ string Root {get{return current.root;}}
+ string Control {get{return Path.Combine(Root,"control")+Path.DirectorySeparatorChar;}}
+ static string LocalPath(string path){
+   if(String.IsNullOrWhiteSpace(path)||!Regex.IsMatch(path,@"^[A-Za-z]:\\")||
+      path.IndexOfAny(Path.GetInvalidPathChars())>=0||path.IndexOf(':',2)>=0||
+      !String.Equals(Path.GetFullPath(path),path,StringComparison.OrdinalIgnoreCase)||
+      path.EndsWith(@"\")||Regex.IsMatch(path,@"[. ](\\|$)"))throw new InvalidDataException();
+   return path;
+ }
+ static void LoadInstances(){
+   var file=Path.Combine(Home,"instances.json");
+   var settings=File.ReadAllBytes(file);
+   using(var sha=System.Security.Cryptography.SHA256.Create())registryHash=BitConverter.ToString(sha.ComputeHash(settings)).Replace("-","");
+   instances=Json.Deserialize<Instance[]>(Encoding.UTF8.GetString(settings).TrimStart('\uFEFF'));
+   if(instances==null||instances.Length==0)throw new InvalidDataException();
+   var ids=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+   var roots=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+   var ports=new HashSet<int>();
+   foreach(var item in instances){
+     if(!Regex.IsMatch(item.id??"", @"\A[a-z0-9][a-z0-9-]{0,39}\z")||
+        !Regex.IsMatch(item.profile??"", @"\A[a-z0-9][a-z0-9-]{0,62}\z")||
+        String.IsNullOrWhiteSpace(item.name)||item.name.Length>60||item.port<1024||item.port>65535||
+        !ids.Add(item.id)||!roots.Add(LocalPath(item.root))||!ports.Add(item.port))throw new InvalidDataException();
+     LocalPath(item.desktopRoot);
+     if(!String.Equals(Path.GetFileName(LocalPath(item.pwsh)),"pwsh.exe",StringComparison.OrdinalIgnoreCase))throw new InvalidDataException();
+     if(!String.IsNullOrEmpty(item.node))LocalPath(item.node);
+     if(!item.legacy && !Regex.IsMatch(item.pinsSha256??"", @"\A[0-9a-fA-F]{64}\z"))throw new InvalidDataException();
+     if(item.legacy && (item.port!=13080 || !String.Equals(item.root,@"D:\Projects\Super-agent-Instance",StringComparison.OrdinalIgnoreCase)))throw new InvalidDataException();
+   }
+   // Scope second-launch events to this installed manager, never to a selected row.
+   using(var sha=System.Security.Cryptography.SHA256.Create())
+     Id=@"Local\SuperAgent_"+BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(file.ToUpperInvariant())),0,12).Replace("-","")+"_";
+ }
  static string[] Actions={"status","start","stop","pause","resume","panel","tray"};
  static readonly JavaScriptSerializer Json=new JavaScriptSerializer();
  static long Now {get{return DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();}}
@@ -37,6 +87,8 @@ class App : ApplicationContext {
     using(var file=File.Create(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,key+".ico")))i.Save(file);
    } return;
   }
+  try{LoadInstances();}
+  catch{MessageBox.Show("请检查程序目录下的 instances.json。实例标识、根目录和端口必须唯一。","Super-agent",MessageBoxButtons.OK,MessageBoxIcon.Warning);return;}
   if(action=="preview" && args.Length==2){
     Application.EnableVisualStyles();Application.SetCompatibleTextRenderingDefault(false);
     var ui=new App("preview");ui.win.ShowInTaskbar=false;ui.win.Opacity=0;ui.win.Show();ui.win.PerformLayout();ui.win.Update();
@@ -44,6 +96,7 @@ class App : ApplicationContext {
     ui.win.Dispose();ui.tray.Dispose();return;
   }
   if(Array.IndexOf(Actions, action)<0)return;
+  if(instances.Length>1 && action!="tray")action="status";
   bool first;
   using(var mutex=new Mutex(true,Id+"UI",out first)){
    if(!first){
@@ -71,7 +124,15 @@ class App : ApplicationContext {
  long generation,startedLocal,stopSent,webSent;
  bool webEnabled;
  string phase="",last="";
- static readonly string Control=Root+@"\control\";
+ Label endpoint;
+ void SelectInstance(Instance item){
+   current=item;
+   generation=startedLocal=stopSent=webSent=0;
+   phase=last="";pid=0;live=valid=draining=held=starting=uncertain=desktop=webEnabled=false;
+   endpoint.Text="127.0.0.1:"+current.port;
+   win.Text="Super-agent  ·  "+current.name;
+   Refresh();
+ }
  static Dictionary<string,object> Read(string path){return Json.Deserialize<Dictionary<string,object>>(File.ReadAllText(path));}
  static string Get(Dictionary<string,object> d,string k){return d!=null&&d.ContainsKey(k)?Convert.ToString(d[k]):"";}
  static long Num(Dictionary<string,object> d,string k){long n;long.TryParse(Get(d,k),out n);return n;}
@@ -98,8 +159,13 @@ class App : ApplicationContext {
   scale=Math.Max(.85f,scale);
   win.AutoScaleMode=AutoScaleMode.None;win.Text="Super-agent  总控面板";win.ClientSize=new Size(U(556),U(456));win.StartPosition=FormStartPosition.CenterScreen;win.FormBorderStyle=FormBorderStyle.FixedSingle;win.MaximizeBox=false;win.BackColor=Color.White;win.Icon=icons[Teal];
   win.FormClosing+=(s,e)=>{if(!quitting&&e.CloseReason==CloseReason.UserClosing){e.Cancel=true;win.Hide();}};
-  TextAt("Flinro",26,16,96,35,23,Ink,true);
-  TextAt("GitHub  /  anteloper-c",123,19,264,32,14,Muted,false);
+  var selector=new ComboBox{DropDownStyle=ComboBoxStyle.DropDownList,Left=U(26),Top=U(21),
+    Width=U(231),DropDownWidth=U(370),Font=FontAt(16,true),ForeColor=Ink};
+  selector.AccessibleName="选择实例";
+  selector.Items.AddRange(instances);
+  selector.SelectedIndex=0;
+  win.Controls.Add(selector);
+  endpoint=TextAt("",268,19,142,32,14,Muted,false);
   badge=TextAt("",411,19,119,32,14,Teal,true);badge.TextAlign=ContentAlignment.MiddleCenter;
   Rule(26,65,504,1);
   title=TextAt("",24,80,503,42,26,Ink,true);
@@ -133,35 +199,49 @@ class App : ApplicationContext {
   stopItem=(ToolStripMenuItem)menu.Items.Add("安全停机",null,(s,e)=>Do("stop"));
   menu.Items.Add(new ToolStripSeparator());
   menu.Items.Add("退出托盘（不停止服务）",null,(s,e)=>{quitting=true;tray.Visible=false;win.Close();ExitThread();});
-  tray.ContextMenuStrip=menu;tray.Icon=icons[Slate];tray.MouseClick+=(s,e)=>{if(e.Button==MouseButtons.Left)Show();};if(initial=="preview"){Refresh();return;}
+  selector.SelectedIndexChanged+=(s,e)=>SelectInstance((Instance)selector.SelectedItem);
+  SelectInstance(instances[0]);
+  tray.ContextMenuStrip=menu;tray.MouseClick+=(s,e)=>{if(e.Button==MouseButtons.Left)Show();};if(initial=="preview"){Refresh();return;}
+  if(instances.Length>1){
+    // Require an explicit visible selection before controlling another host.
+    startItem.Visible=stopItem.Visible=pauseItem.Visible=panelItem.Visible=false;
+  }
   tray.Visible=true;
-  timer.Interval=800;timer.Tick+=(s,e)=>{Refresh();foreach(var pair in events)if(pair.Value.WaitOne(0))Do(pair.Key);};timer.Start();Refresh();Do(initial);
+  timer.Interval=800;timer.Tick+=(s,e)=>{Refresh();foreach(var pair in events)if(pair.Value.WaitOne(0))Do(instances.Length>1?"status":pair.Key);};timer.Start();Refresh();Do(initial);
  }
  void Show(){win.Show();win.WindowState=FormWindowState.Normal;win.Activate();}
- void Tip(string msg){tray.ShowBalloonTip(4500,"Super-agent",msg,ToolTipIcon.Info);}
+ void Tip(string msg){tray.ShowBalloonTip(4500,current.name,msg,ToolTipIcon.Info);}
  void Refresh(){
   try{
-    var r=Read(Root+@"\review\host-status.json");
+    var report=Root+@"\review\host-status.json";
+    var r=File.Exists(report)?Read(report):null;
+    if(r==null && (File.Exists(report) || current.legacy || !Directory.Exists(Control) || File.Exists(Control+"status.json") ||
+       !File.Exists(Path.Combine(Root,"host-pins.json"))))throw new IOException();
+    if(r!=null&&!current.legacy&&(Get(r,"instance")!=current.id||Num(r,"port")!=current.port))throw new InvalidDataException();
     pid=(int)Num(r,"hostPid");live=false;uncertain=false;
     desktop=false;
     long processTime=0;
     if(pid>0 && Get(r,"phase")=="running")try{using(var p=Process.GetProcessById(pid)){
       string exe=p.MainModule.FileName;
-      desktop=String.Equals(exe,@"D:\Coming\DeepSeek Harness.exe",StringComparison.OrdinalIgnoreCase);
-      live=desktop || (p.ProcessName=="node" && String.Equals(exe,@"D:\ruanjian2\node.exe",StringComparison.OrdinalIgnoreCase));
+      desktop=String.Equals(exe,Path.Combine(current.desktopRoot,"DeepSeek Harness.exe"),StringComparison.OrdinalIgnoreCase);
+      live=desktop || (p.ProcessName=="node" && String.Equals(exe,current.node,StringComparison.OrdinalIgnoreCase));
       processTime=new DateTimeOffset(p.StartTime).ToUnixTimeMilliseconds();
     }}catch(ArgumentException){}
     var status=File.Exists(Control+"status.json")?Read(Control+"status.json"):null;
     generation=Num(status,"started");
-    valid=live && generation>=processTime && generation<=Num(status,"at") && Num(status,"pid")==pid && Now-Num(status,"at")<12500 && Now>=Num(status,"at");
+    bool identity=current.legacy ? Get(status,"instance")=="" :
+      Get(status,"instance")==current.id && Num(status,"port")==current.port;
+    valid=live && identity && generation>=processTime && generation<=Num(status,"at") && Num(status,"pid")==pid && Now-Num(status,"at")<12500 && Now>=Num(status,"at");
     if(valid)startedLocal=0;
     starting=!valid && ((startedLocal>0 && Now-startedLocal<120000) || (live && Get(r,"phase")=="running" && DateTime.TryParse(Get(r,"startedUtc"),out bootTime) && (DateTime.Now-bootTime).TotalSeconds<120));
-    uncertain=!valid && !starting && (live || (Get(r,"phase")??"").StartsWith("failed") || Get(r,"phase")=="running");
+    var reported=Get(r,"phase");
+    if(!current.legacy && (reported=="failed-preflight" || reported=="failed-exit"))starting=false;
+    uncertain=!valid && !starting && (live || (r!=null && reported!="exited"));
     phase=valid?Get(status,"phase"):starting?"opening":uncertain?"fault":"off";
     draining=phase=="draining";held=phase=="hold"||draining;
     var color=phase=="ready"?Teal:phase=="off"?Slate:phase=="error"||phase=="fault"?Red:Amber;
     string label=phase=="ready"?"正在接单":phase=="opening"?"正在启动":phase=="starting"?"等待 GitHub 轮询":phase=="off"?"服务已停止":phase=="draining"?"等待任务完成":phase=="hold"?"已暂停接单":phase=="disabled"?"接单已停用":phase=="error"?"组件需要检查":"需要检查启动状态";
-    tray.Icon=icons[color];tray.Text="Super-agent · "+label;title.ForeColor=Ink;
+    tray.Icon=icons[color];tray.Text=current.id+" · "+label;title.ForeColor=Ink;
     badge.Text=valid?"●  宿主在线":starting?"●  启动中":uncertain?"●  状态异常":File.Exists(Control+"hold")?"●  接单暂停":"●  已离线";
     badge.ForeColor=valid?Color.FromArgb(0,101,77):uncertain?Red:Slate;
     badge.BackColor=valid?Color.FromArgb(224,246,239):uncertain?Color.MistyRose:!starting&&File.Exists(Control+"hold")?Color.FromArgb(255,241,213):Bg;
@@ -172,9 +252,11 @@ class App : ApplicationContext {
     var modelId=Get(status,"model");
     model.Text=valid?(modelId=="deepseek-flash"?"DeepSeek Flash":modelId):"—";
     runtime.Text=valid?(desktop?"桌面客户端 CLI":"独立 CLI")+"     PID "+pid:"Windows 本机    ·    手动启动";
-    details.Text=valid?"待处理线程  "+Num(status,"threads")+"       后台操作  "+(Get(status,"effects")=="True"?"有":"无")+"       回环端口  13080":"本机管理地址    127.0.0.1:13080";
-    caption.Text=draining?"等待工单和回执完成，恢复接单可取消停机。":valid&&Get(status,"review")=="True"?"停机受阻，请在 Web 面板检查未完成工单和待发回执。":uncertain?"请检查实例 review 目录内的 host-status.json。":phase=="off"?(File.Exists(Control+"hold")?"启动后仍暂停接单，确认服务正常后可手动恢复。":"关闭窗口只隐藏到托盘。停止服务请选择安全停机。"):held?"不接收新指令，已接工单仍可执行和回帖。":phase=="ready"?"按来源和发令名单接单，GitHub 指令为 /yuer07。":phase=="error"?"请在 Web 面板查看异常组件。":"请等待宿主和 GitHub 连接就绪。";
-    start.Enabled=startItem.Enabled=!live&&!starting&&!uncertain;
+    details.Text=valid?"待处理线程  "+Num(status,"threads")+"       后台操作  "+(Get(status,"effects")=="True"?"有":"无")+"       端口  "+current.port:"DSH profile    "+current.profile;
+    caption.Text=draining?"等待工单和回执完成，恢复接单可取消停机。":valid&&Get(status,"review")=="True"?"停机受阻，请在 Web 面板检查未完成工单和待发回执。":uncertain?"请检查实例 review 目录内的 host-status.json。":phase=="off"?(File.Exists(Control+"hold")?"启动后仍暂停接单，确认服务正常后可手动恢复。":"关闭窗口只隐藏到托盘。停止服务请选择安全停机。"):held?"不接收新指令，已接工单仍可执行和回帖。":phase=="ready"?"按当前实例的来源、触发规则和发令名单接单。":phase=="error"?"请在 Web 面板查看异常组件。":"请等待宿主和 GitHub 连接就绪。";
+    if(!current.legacy && reported=="failed-preflight")
+      caption.Text="启动前检查未通过，请核对实例清单、文件版本和目录。";
+    start.Enabled=startItem.Enabled=!live&&!starting&&(!uncertain||reported=="failed-preflight");
     webEnabled=valid&&desktop&&Get(status,"webState")!="";
     if(webSent>0 && (!valid || generation>webSent))webSent=0;
     if(webSent>0){
@@ -190,28 +272,38 @@ class App : ApplicationContext {
     if(stopSent>0&&!live&&!starting&&phase=="off"){Tip("宿主已退出。");stopSent=0;}
     if(last!=phase&&last!=""&&(phase=="fault"||phase=="error"||phase=="ready"))Tip(label);
     last=phase;
-  }catch{valid=false;live=true;uncertain=true;title.Text="状态暂不可用";start.Enabled=stop.Enabled=pause.Enabled=panel.Enabled=false;startItem.Enabled=stopItem.Enabled=pauseItem.Enabled=panelItem.Enabled=false;title.ForeColor=Red;tray.Icon=icons[Red];}
+  }catch{valid=false;live=true;uncertain=true;title.Text="状态暂不可用";
+    foreach(var value in values)value.Text="—";
+    account.Text=model.Text=runtime.Text=details.Text="—";
+    caption.Text="请检查所选实例的控制目录、启动清单和宿主状态。";
+    badge.Text="●  状态未知";badge.ForeColor=Red;badge.BackColor=Color.MistyRose;tray.Text=current.id+" · 状态未知";
+    start.Enabled=stop.Enabled=pause.Enabled=panel.Enabled=false;startItem.Enabled=stopItem.Enabled=pauseItem.Enabled=panelItem.Enabled=false;title.ForeColor=Red;tray.Icon=icons[Red];}
  }
  DateTime bootTime;
  void Do(string action){
   try{
+   var seenPid=pid;
+   var seenGeneration=generation;
    Refresh();
    if(action=="tray")return;
    if(action=="status"){Show();return;}
    if(action=="start"){
-     if(live||starting||uncertain){Show();return;}
-     string ps=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),@".cache\codex-runtimes\codex-primary-runtime\dependencies\native\powershell\pwsh.exe");
-     if(!File.Exists(ps))throw new IOException();
-     var info=new ProcessStartInfo(ps,"-NoProfile -NonInteractive -File \""+Root+"\\Flinro-Host.ps1\""){UseShellExecute=false,CreateNoWindow=true,WindowStyle=ProcessWindowStyle.Hidden,WorkingDirectory=Root+@"\home"};
+     if(!start.Enabled){Show();return;}
+     string script=current.legacy?Path.Combine(Root,"Flinro-Host.ps1"):Path.Combine(Home,"SuperAgent-Host.ps1");
+     if(!File.Exists(current.pwsh)||!File.Exists(script))throw new IOException();
+     var args="-NoProfile -NonInteractive -File \""+script+"\"";
+     if(!current.legacy)args+=" -InstanceId "+current.id+" -RegistryHash "+registryHash;
+     var info=new ProcessStartInfo(current.pwsh,args){UseShellExecute=false,CreateNoWindow=true,WindowStyle=ProcessWindowStyle.Hidden,WorkingDirectory=current.legacy?Path.Combine(Root,"home"):Root};
      using(var started=Process.Start(info)){} startedLocal=Now;Refresh();Show();return;
    }
+   if(valid && (pid!=seenPid || generation!=seenGeneration)){Show();Tip("宿主已切换，请确认状态后重试。");return;}
    if(!valid){Show();Tip(live?"尚未收到有效心跳，未强制结束任何进程。":"服务未启动。");return;}
    if(action=="panel"){
      if(draining||!webEnabled){Show();Tip("当前宿主尚未就绪，暂时无法打开管理页。");return;}
      string target=Control+"web-request.json";
      string part=Control+"web-"+Guid.NewGuid().ToString("N")+".tmp";
      long when=Now;
-     File.WriteAllText(part,Json.Serialize(new {action="panel",pid=pid,started=generation,at=when}),new UTF8Encoding(false));
+     File.WriteAllText(part,Json.Serialize(new {instance=current.id,action="panel",pid=pid,started=generation,at=when}),new UTF8Encoding(false));
      if(File.Exists(target))File.Replace(part,target,null);else File.Move(part,target);
      webSent=when;Refresh();return;
    }
@@ -219,7 +311,7 @@ class App : ApplicationContext {
      if((action=="resume" && !held)||(action=="pause" && (held||phase=="disabled"))){Show();return;}
      if(draining&&action!="resume"){Show();return;}
      string temp=Control+"request."+Guid.NewGuid().ToString("N")+".tmp";
-     File.WriteAllText(temp,Json.Serialize(new {action=action,pid=pid,started=generation,at=Now}),new UTF8Encoding(false));
+     File.WriteAllText(temp,Json.Serialize(new {instance=current.id,action=action,pid=pid,started=generation,at=Now}),new UTF8Encoding(false));
      string req=Control+"request.json";
      if(File.Exists(req))File.Replace(temp,req,null);else File.Move(temp,req);
      if(action=="stop")stopSent=Now;else if(action=="resume")stopSent=0;
