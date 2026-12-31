@@ -97,3 +97,20 @@ interpreted as zero pending tasks. The installed supervisor creates a hold
 marker on each manual start when it is absent. Resume is a separate action.
 Closing the window hides the manager. Use safe shutdown to drain work before
 stopping the host. Leaving the tray alone does not stop the host.
+
+
+### Opening the local management page
+
+Use **打开管理页** in the running Windows panel, including after a browser
+session expires. A direct request to the bare loopback URL without a valid
+cookie can return HTTP 401. Keep DSH's native token provider enabled.
+The panel uses a separate local request file containing the host PID,
+generation and request time. The owner process asks the desktop DSH
+webserver/entry-url event for its browser login entry. Only the configured
+loopback origin is accepted. The entry is passed via standard input to a
+fixed Windows browser launcher. It does not go into the request file, status
+file or panel. The launcher reports dispatch only, not a successful login.
+
+Use this integration only on a trusted single-user Windows instance. Keep
+the control directory private to the operator. Install the panel and plugin
+together. Older hosts without this integration leave the button disabled.

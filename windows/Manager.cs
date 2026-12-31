@@ -68,7 +68,8 @@ class App : ApplicationContext {
  ToolStripMenuItem startItem, stopItem, pauseItem, panelItem;
  bool live, valid, draining, held, quitting, starting, uncertain;
  int pid;
- long generation,startedLocal,stopSent;
+ long generation,startedLocal,stopSent,webSent;
+ bool webEnabled;
  string phase="",last="";
  static readonly string Control=Root+@"\control\";
  static Dictionary<string,object> Read(string path){return Json.Deserialize<Dictionary<string,object>>(File.ReadAllText(path));}
@@ -174,7 +175,15 @@ class App : ApplicationContext {
     details.Text=valid?"待处理线程  "+Num(status,"threads")+"       后台操作  "+(Get(status,"effects")=="True"?"有":"无")+"       回环端口  13080":"本机管理地址    127.0.0.1:13080";
     caption.Text=draining?"等待工单和回执完成，恢复接单可取消停机。":valid&&Get(status,"review")=="True"?"停机受阻，请在 Web 面板检查未完成工单和待发回执。":uncertain?"请检查实例 review 目录内的 host-status.json。":phase=="off"?(File.Exists(Control+"hold")?"启动后仍暂停接单，确认服务正常后可手动恢复。":"关闭窗口只隐藏到托盘。停止服务请选择安全停机。"):held?"不接收新指令，已接工单仍可执行和回帖。":phase=="ready"?"只响应 anteloper-c 在 Flinro 新线程中的 /yuer07 指令。":phase=="error"?"请在 Web 面板查看异常组件。":"请等待宿主和 GitHub 连接就绪。";
     start.Enabled=startItem.Enabled=!live&&!starting&&!uncertain;
-    panel.Enabled=panelItem.Enabled=valid;
+    webEnabled=valid&&desktop&&Get(status,"webState")!="";
+    if(webSent>0 && (!valid || generation>webSent))webSent=0;
+    if(webSent>0){
+      var state=Num(status,"webAt")==webSent?Get(status,"webState"):"";
+      if(state=="sent"){webSent=0;Tip("已交给默认浏览器，请在浏览器中查看管理页。");}
+      else if(state=="failed"||Now-webSent>23000){webSent=0;Tip("管理页未能打开，请检查默认浏览器和宿主状态。");}
+      else caption.Text="正在通过本机 DSH 登录入口打开管理页…";
+    }
+    panel.Enabled=panelItem.Enabled=webEnabled&&!draining&&webSent==0;
     stop.Enabled=stopItem.Enabled=valid&&!draining;
     pause.Enabled=pauseItem.Enabled=valid&&phase!="disabled";
     pause.Text=pauseItem.Text=held?"恢复接单":"暂停接单";
@@ -197,7 +206,15 @@ class App : ApplicationContext {
      using(var started=Process.Start(info)){} startedLocal=Now;Refresh();Show();return;
    }
    if(!valid){Show();Tip(live?"尚未收到有效心跳，未强制结束任何进程。":"服务未启动。");return;}
-   if(action=="panel"){Process.Start(new ProcessStartInfo("http://127.0.0.1:13080/"){UseShellExecute=true});return;}
+   if(action=="panel"){
+     if(draining||!webEnabled){Show();Tip("当前宿主尚未就绪，暂时无法打开管理页。");return;}
+     string target=Control+"web-request.json";
+     string part=Control+"web-"+Guid.NewGuid().ToString("N")+".tmp";
+     long when=Now;
+     File.WriteAllText(part,Json.Serialize(new {action="panel",pid=pid,started=generation,at=when}),new UTF8Encoding(false));
+     if(File.Exists(target))File.Replace(part,target,null);else File.Move(part,target);
+     webSent=when;Refresh();return;
+   }
    if(action=="stop"||action=="pause"||action=="resume"){
      if((action=="resume" && !held)||(action=="pause" && (held||phase=="disabled"))){Show();return;}
      if(draining&&action!="resume"){Show();return;}
