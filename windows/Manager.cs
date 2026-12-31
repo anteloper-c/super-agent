@@ -1,0 +1,214 @@
+using System;
+using System.IO;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Windows.Forms;
+using System.Threading;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Web.Script.Serialization;
+using System.Collections.Generic;
+using System.Text;
+
+class App : ApplicationContext {
+ static readonly string Root=Directory.GetParent(AppDomain.CurrentDomain.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar)).FullName;
+ const string Id="Local\\Flinro_37bd3d85_";
+ static string[] Actions={"status","start","stop","pause","resume","panel","tray"};
+ static readonly JavaScriptSerializer Json=new JavaScriptSerializer();
+ static long Now {get{return DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();}}
+ [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr icon);
+ static Icon Mark(Color color,string kind) {
+  using(var bmp=new Bitmap(48,48))using(var g=Graphics.FromImage(bmp)){
+   g.SmoothingMode=SmoothingMode.AntiAlias;
+   using(var b=new SolidBrush(color)){g.FillEllipse(b,1,1,46,46);}
+   if(kind=="start")g.FillPolygon(Brushes.White,new[]{new Point(18,12),new Point(37,24),new Point(18,36)});
+   else if(kind=="stop")g.FillRectangle(Brushes.White,15,15,18,18);
+   else if(kind=="panel"){using(var p=new Pen(Color.White,3)){g.DrawRectangle(p,11,14,26,20);g.DrawLine(p,11,20,37,20);g.DrawLine(p,20,20,20,34);}}
+   else using(var pen=new Pen(Color.White,5)){pen.StartCap=LineCap.Round;pen.EndCap=LineCap.Round;pen.LineJoin=LineJoin.Round;g.DrawLines(pen,new[]{new Point(31,13),new Point(17,13),new Point(14,20),new Point(33,27),new Point(30,35),new Point(16,35)});}
+   var ptr=bmp.GetHicon();try{return (Icon)Icon.FromHandle(ptr).Clone();}finally{DestroyIcon(ptr);}
+  }
+ }
+ static readonly Color Teal=Color.FromArgb(0,137,109),Amber=Color.FromArgb(202,124,5),Red=Color.FromArgb(191,61,57),Slate=Color.FromArgb(81,99,120),Blue=Color.FromArgb(0,112,95);
+ [STAThread] static void Main(string[] args){
+  var action=args.Length==0?"status":args[0];
+  if(action=="icons"){
+   foreach(string key in new[]{"start","stop","panel","status"}){
+    using(var i=Mark(key=="start"?Teal:key=="stop"?Red:key=="panel"?Blue:Slate,key))
+    using(var file=File.Create(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,key+".ico")))i.Save(file);
+   } return;
+  }
+  if(action=="preview" && args.Length==2){
+    Application.EnableVisualStyles();Application.SetCompatibleTextRenderingDefault(false);
+    var ui=new App("preview");ui.win.ShowInTaskbar=false;ui.win.Opacity=0;ui.win.Show();ui.win.PerformLayout();ui.win.Update();
+    using(var b=new Bitmap(ui.win.Width,ui.win.Height)){ui.win.DrawToBitmap(b, new Rectangle(0,0,b.Width,b.Height));b.Save(args[1],System.Drawing.Imaging.ImageFormat.Png);}
+    ui.win.Dispose();ui.tray.Dispose();return;
+  }
+  if(Array.IndexOf(Actions, action)<0)return;
+  bool first;
+  using(var mutex=new Mutex(true,Id+"UI",out first)){
+   if(!first){
+    for(int n=0;n<20;n++)try{using(var s=EventWaitHandle.OpenExisting(Id+action))s.Set();return;}catch(WaitHandleCannotBeOpenedException){Thread.Sleep(100);}
+    return;
+   }
+   Application.EnableVisualStyles();
+   Application.SetCompatibleTextRenderingDefault(false);
+   Application.Run(new App(action));
+  }
+ }
+ Dictionary<string,EventWaitHandle> events=new Dictionary<string,EventWaitHandle>();
+ Dictionary<Color,Icon> icons=new Dictionary<Color,Icon>();
+ NotifyIcon tray=new NotifyIcon();
+ System.Windows.Forms.Timer timer=new System.Windows.Forms.Timer();
+ Form win=new Form();
+ Label title, details, caption, badge, account, model, runtime;
+ Label[] values=new Label[4];
+ bool desktop;
+ float scale=1f;
+ Button start, stop, pause, panel;
+ ToolStripMenuItem startItem, stopItem, pauseItem, panelItem;
+ bool live, valid, draining, held, quitting, starting, uncertain;
+ int pid;
+ long generation,startedLocal,stopSent;
+ string phase="",last="";
+ static readonly string Control=Root+@"\control\";
+ static Dictionary<string,object> Read(string path){return Json.Deserialize<Dictionary<string,object>>(File.ReadAllText(path));}
+ static string Get(Dictionary<string,object> d,string k){return d!=null&&d.ContainsKey(k)?Convert.ToString(d[k]):"";}
+ static long Num(Dictionary<string,object> d,string k){long n;long.TryParse(Get(d,k),out n);return n;}
+ static readonly Color Ink=Color.FromArgb(24,39,56),Muted=Color.FromArgb(72,91,112),Line=Color.FromArgb(222,228,235),Bg=Color.FromArgb(245,248,251);
+ int U(int a){return (int)Math.Round(a*scale);}
+ Font FontAt(float size,bool bold){return new Font("Microsoft YaHei UI",size*scale,bold?FontStyle.Bold:FontStyle.Regular,GraphicsUnit.Pixel);}
+ Label TextAt(string text,int x,int y,int w,int h,float size,Color color,bool bold){
+   var label=new Label{AutoSize=false,Text=text,Left=U(x),Top=U(y),Width=U(w),Height=U(h),Font=FontAt(size,bold),ForeColor=color,TextAlign=ContentAlignment.MiddleLeft,AutoEllipsis=true,UseMnemonic=false};
+   win.Controls.Add(label);return label;
+ }
+ void Rule(int x,int y,int w,int h){TextAt("",x,y,w,h,12,Ink,false).BackColor=Line;}
+ Button ButtonAt(string name,int x,int width,Color color,bool primary,Action act){
+   var b=new Button{Text=name,Left=U(x),Top=U(386),Width=U(width),Height=U(44),FlatStyle=FlatStyle.Flat,UseVisualStyleBackColor=false,Cursor=Cursors.Hand,Font=FontAt(15,true)};
+   b.FlatAppearance.BorderSize=1;
+   Action paint=()=>{b.BackColor=!b.Enabled?Bg:primary?Blue:Color.White;b.ForeColor=!b.Enabled?Muted:primary?Color.White:color;b.FlatAppearance.BorderColor=!b.Enabled?Line:primary?Blue:color==Red?Color.FromArgb(221,175,175):Color.FromArgb(175,191,207);};
+   b.EnabledChanged+=(s,e)=>paint();paint();b.Click+=(s,e)=>act();win.Controls.Add(b);return b;
+ }
+ App(string initial){
+  if(initial!="preview")foreach(var a in Actions)events[a]=new EventWaitHandle(false,EventResetMode.AutoReset,Id+a);
+  foreach(var c in new[]{Slate,Teal,Red,Amber})icons[c]=Mark(c,"status");
+  using(var screen=Graphics.FromHwnd(IntPtr.Zero))scale=screen.DpiX/96f;
+  var area=Screen.PrimaryScreen.WorkingArea;
+  scale=Math.Min(scale, Math.Min((area.Width-24)/556f,(area.Height-90)/456f));
+  scale=Math.Max(.85f,scale);
+  win.AutoScaleMode=AutoScaleMode.None;win.Text="Super-agent  总控面板";win.ClientSize=new Size(U(556),U(456));win.StartPosition=FormStartPosition.CenterScreen;win.FormBorderStyle=FormBorderStyle.FixedSingle;win.MaximizeBox=false;win.BackColor=Color.White;win.Icon=icons[Teal];
+  win.FormClosing+=(s,e)=>{if(!quitting&&e.CloseReason==CloseReason.UserClosing){e.Cancel=true;win.Hide();}};
+  TextAt("Flinro",26,16,96,35,23,Ink,true);
+  TextAt("GitHub  /  anteloper-c",123,19,264,32,14,Muted,false);
+  badge=TextAt("",411,19,119,32,14,Teal,true);badge.TextAlign=ContentAlignment.MiddleCenter;
+  Rule(26,65,504,1);
+  title=TextAt("",24,80,503,42,26,Ink,true);
+  caption=TextAt("",26,125,505,30,14,Muted,false);
+  string[] names={"运行中","未结束工单","待发回执","已完成"};
+  for(int i=0;i<4;i++){
+    var name=TextAt(names[i],26+i*126,170,126,34,14,Muted,false);
+    values[i]=TextAt("—",26+i*126,204,126,43,25,Ink,true);
+    name.TextAlign=ContentAlignment.BottomCenter;values[i].TextAlign=ContentAlignment.MiddleCenter;
+    name.BackColor=values[i].BackColor=Bg;
+    if(i>0){Rule(26+i*126,184,1,49);win.Controls[win.Controls.Count-1].BringToFront();}
+  }
+  TextAt("执行账号",26,263,89,28,14,Muted,false);
+  account=TextAt("",122,263,144,28,15,Ink,true);
+  TextAt("模型",280,263,64,28,14,Muted,false);
+  model=TextAt("",347,263,186,28,15,Ink,true);
+  TextAt("运行环境",26,294,89,28,14,Muted,false);
+  runtime=TextAt("",122,294,410,28,14,Ink,false);
+  details=TextAt("",26,327,504,28,14,Muted,false);
+  Rule(26,368,504,1);
+  start=ButtonAt("启动服务",26,108,Ink,true,()=>Do("start"));
+  pause=ButtonAt("暂停接单",146,112,Ink,false,()=>Do(held?"resume":"pause"));
+  stop=ButtonAt("安全停机",422,108,Red,false,()=>Do("stop"));
+  panel=ButtonAt("打开管理页",270,140,Ink,false,()=>Do("panel"));
+  var menu=new ContextMenuStrip();
+  menu.Items.Add("查看运行状态",null,(s,e)=>Show());
+  panelItem=(ToolStripMenuItem)menu.Items.Add("打开管理面板",null,(s,e)=>Do("panel"));
+  menu.Items.Add(new ToolStripSeparator());
+  startItem=(ToolStripMenuItem)menu.Items.Add("启动服务",null,(s,e)=>Do("start"));
+  pauseItem=(ToolStripMenuItem)menu.Items.Add("暂停接单",null,(s,e)=>Do(held?"resume":"pause"));
+  stopItem=(ToolStripMenuItem)menu.Items.Add("安全停机",null,(s,e)=>Do("stop"));
+  menu.Items.Add(new ToolStripSeparator());
+  menu.Items.Add("退出托盘（不停止服务）",null,(s,e)=>{quitting=true;tray.Visible=false;win.Close();ExitThread();});
+  tray.ContextMenuStrip=menu;tray.Icon=icons[Slate];tray.MouseClick+=(s,e)=>{if(e.Button==MouseButtons.Left)Show();};if(initial=="preview"){Refresh();return;}
+  tray.Visible=true;
+  timer.Interval=800;timer.Tick+=(s,e)=>{Refresh();foreach(var pair in events)if(pair.Value.WaitOne(0))Do(pair.Key);};timer.Start();Refresh();Do(initial);
+ }
+ void Show(){win.Show();win.WindowState=FormWindowState.Normal;win.Activate();}
+ void Tip(string msg){tray.ShowBalloonTip(4500,"Super-agent",msg,ToolTipIcon.Info);}
+ void Refresh(){
+  try{
+    var r=Read(Root+@"\review\host-status.json");
+    pid=(int)Num(r,"hostPid");live=false;uncertain=false;
+    desktop=false;
+    long processTime=0;
+    if(pid>0 && Get(r,"phase")=="running")try{using(var p=Process.GetProcessById(pid)){
+      string exe=p.MainModule.FileName;
+      desktop=String.Equals(exe,@"D:\Coming\DeepSeek Harness.exe",StringComparison.OrdinalIgnoreCase);
+      live=desktop || (p.ProcessName=="node" && String.Equals(exe,@"D:\ruanjian2\node.exe",StringComparison.OrdinalIgnoreCase));
+      processTime=new DateTimeOffset(p.StartTime).ToUnixTimeMilliseconds();
+    }}catch(ArgumentException){}
+    var status=File.Exists(Control+"status.json")?Read(Control+"status.json"):null;
+    generation=Num(status,"started");
+    valid=live && generation>=processTime && generation<=Num(status,"at") && Num(status,"pid")==pid && Now-Num(status,"at")<12500 && Now>=Num(status,"at");
+    if(valid)startedLocal=0;
+    starting=!valid && ((startedLocal>0 && Now-startedLocal<120000) || (live && Get(r,"phase")=="running" && DateTime.TryParse(Get(r,"startedUtc"),out bootTime) && (DateTime.Now-bootTime).TotalSeconds<120));
+    uncertain=!valid && !starting && (live || (Get(r,"phase")??"").StartsWith("failed") || Get(r,"phase")=="running");
+    phase=valid?Get(status,"phase"):starting?"opening":uncertain?"fault":"off";
+    draining=phase=="draining";held=phase=="hold"||draining;
+    var color=phase=="ready"?Teal:phase=="off"?Slate:phase=="error"||phase=="fault"?Red:Amber;
+    string label=phase=="ready"?"正在接单":phase=="opening"?"正在启动":phase=="starting"?"等待 GitHub 轮询":phase=="off"?"服务已停止":phase=="draining"?"等待任务完成":phase=="hold"?"已暂停接单":phase=="disabled"?"接单已停用":phase=="error"?"组件需要检查":"需要检查启动状态";
+    tray.Icon=icons[color];tray.Text="Super-agent · "+label;title.ForeColor=Ink;
+    badge.Text=valid?"●  宿主在线":starting?"●  启动中":uncertain?"●  状态异常":File.Exists(Control+"hold")?"●  接单暂停":"●  已离线";
+    badge.ForeColor=valid?Color.FromArgb(0,101,77):uncertain?Red:Slate;
+    badge.BackColor=valid?Color.FromArgb(224,246,239):uncertain?Color.MistyRose:!starting&&File.Exists(Control+"hold")?Color.FromArgb(255,241,213):Bg;
+    if(title.Text!=label)title.Text=label;
+    string[] metric={"running","open","waiting","ended"};
+    for(int i=0;i<4;i++)values[i].Text=valid?Num(status,metric[i]).ToString():"—";
+    account.Text=valid?Get(status,"agent"):"—";
+    var modelId=Get(status,"model");
+    model.Text=valid?(modelId=="deepseek-flash"?"DeepSeek Flash":modelId):"—";
+    runtime.Text=valid?(desktop?"桌面客户端 CLI":"独立 CLI")+"     PID "+pid:"Windows 本机    ·    手动启动";
+    details.Text=valid?"待处理线程  "+Num(status,"threads")+"       后台操作  "+(Get(status,"effects")=="True"?"有":"无")+"       回环端口  13080":"本机管理地址    127.0.0.1:13080";
+    caption.Text=draining?"等待工单和回执完成，恢复接单可取消停机。":valid&&Get(status,"review")=="True"?"停机受阻，请在 Web 面板检查未完成工单和待发回执。":uncertain?"请检查实例 review 目录内的 host-status.json。":phase=="off"?(File.Exists(Control+"hold")?"启动后仍暂停接单，确认服务正常后可手动恢复。":"关闭窗口只隐藏到托盘。停止服务请选择安全停机。"):held?"不接收新指令，已接工单仍可执行和回帖。":phase=="ready"?"只响应 anteloper-c 在 Flinro 新线程中的 /yuer07 指令。":phase=="error"?"请在 Web 面板查看异常组件。":"请等待宿主和 GitHub 连接就绪。";
+    start.Enabled=startItem.Enabled=!live&&!starting&&!uncertain;
+    panel.Enabled=panelItem.Enabled=valid;
+    stop.Enabled=stopItem.Enabled=valid&&!draining;
+    pause.Enabled=pauseItem.Enabled=valid&&phase!="disabled";
+    pause.Text=pauseItem.Text=held?"恢复接单":"暂停接单";
+    if(stopSent>0&&!live&&!starting&&phase=="off"){Tip("宿主已退出。");stopSent=0;}
+    if(last!=phase&&last!=""&&(phase=="fault"||phase=="error"||phase=="ready"))Tip(label);
+    last=phase;
+  }catch{valid=false;live=true;uncertain=true;title.Text="状态暂不可用";start.Enabled=stop.Enabled=pause.Enabled=panel.Enabled=false;startItem.Enabled=stopItem.Enabled=pauseItem.Enabled=panelItem.Enabled=false;title.ForeColor=Red;tray.Icon=icons[Red];}
+ }
+ DateTime bootTime;
+ void Do(string action){
+  try{
+   Refresh();
+   if(action=="tray")return;
+   if(action=="status"){Show();return;}
+   if(action=="start"){
+     if(live||starting||uncertain){Show();return;}
+     string ps=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),@".cache\codex-runtimes\codex-primary-runtime\dependencies\native\powershell\pwsh.exe");
+     if(!File.Exists(ps))throw new IOException();
+     var info=new ProcessStartInfo(ps,"-NoProfile -NonInteractive -File \""+Root+"\\Flinro-Host.ps1\""){UseShellExecute=false,CreateNoWindow=true,WindowStyle=ProcessWindowStyle.Hidden,WorkingDirectory=Root+@"\home"};
+     using(var started=Process.Start(info)){} startedLocal=Now;Refresh();Show();return;
+   }
+   if(!valid){Show();Tip(live?"尚未收到有效心跳，未强制结束任何进程。":"服务未启动。");return;}
+   if(action=="panel"){Process.Start(new ProcessStartInfo("http://127.0.0.1:13080/"){UseShellExecute=true});return;}
+   if(action=="stop"||action=="pause"||action=="resume"){
+     if((action=="resume" && !held)||(action=="pause" && (held||phase=="disabled"))){Show();return;}
+     if(draining&&action!="resume"){Show();return;}
+     string temp=Control+"request."+Guid.NewGuid().ToString("N")+".tmp";
+     File.WriteAllText(temp,Json.Serialize(new {action=action,pid=pid,started=generation,at=Now}),new UTF8Encoding(false));
+     string req=Control+"request.json";
+     if(File.Exists(req))File.Replace(temp,req,null);else File.Move(temp,req);
+     if(action=="stop")stopSent=Now;else if(action=="resume")stopSent=0;
+     Show();caption.Text="操作已提交，正在等待宿主确认。";
+   }
+  }catch{Show();Tip("操作没有完成，请检查启动条件和管理文件。");}
+ }
+ protected override void ExitThreadCore(){timer.Stop();tray.Visible=false;tray.Dispose();foreach(var ev in events.Values)ev.Dispose();foreach(var icon in icons.Values)icon.Dispose();base.ExitThreadCore();}
+}

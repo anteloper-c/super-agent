@@ -68,3 +68,32 @@ separate arguments. This lets the supervisor track the host PID rather than a
 temporary shell. A controller that recognizes only node.exe cannot reliably
 manage this host. Keep the descriptor staged until the controller can check
 the exact path, process generation, PID and a current application heartbeat.
+
+
+## Flinro control panel on Windows
+
+The panel in windows/Manager.cs is for the local Flinro installation. It
+expects an instance root one directory above its executable, a matching
+Flinro-Host.ps1 in that root, and the installed PowerShell 7 runtime. Review
+the executable paths and display labels before using it on another machine.
+The authenticated Web panel listens on 127.0.0.1:13080. Local account data,
+profile files and the machine-specific process factory stay outside this repo.
+
+Build from the repository root with Windows .NET Framework 4.8. Pass
+/win32icon with the existing status icon if desired.
+
+    $csc = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+    & $csc /nologo /target:winexe /optimize+ /codepage:65001 /r:System.Web.Extensions.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll /win32manifest:windows\Manager.manifest /out:SuperAgent.exe windows\Manager.cs
+
+Place the resulting executable in the instance scripts directory. Keep one
+desktop shortcut to SuperAgent.exe with the argument status. The status view
+never starts a host. The preview argument followed by a PNG output path
+renders a view and exits without registering control events. Treat rendered
+screenshots as private when connected to a live instance.
+
+The manager checks the reported host PID, the exact executable path, the
+process start time and a fresh heartbeat. Missing or stale data must not be
+interpreted as zero pending tasks. The installed supervisor creates a hold
+marker on each manual start when it is absent. Resume is a separate action.
+Closing the window hides the manager. Use safe shutdown to drain work before
+stopping the host. Leaving the tray alone does not stop the host.
