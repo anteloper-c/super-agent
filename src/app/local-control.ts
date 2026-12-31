@@ -153,7 +153,11 @@ export function localControl(ctx: Context, runtime: Runtime): void {
       const phase = draining ? 'draining' : paused ? 'hold' : settings.paused || !github?.enabled ? 'disabled'
         : health.runtime?.state !== 'ready' || Object.values(health).some(h => h.state === 'error') ? 'error'
         : health.github?.state === 'ready' ? 'ready' : 'starting'
+      // Optional display metadata must never block the heartbeat or shutdown.
+      let activeDshSubagents: string[] = []
+      try { activeDshSubagents = runtime.sessions.activeSubagentModels() } catch { /* omit unavailable agents */ }
       const data = { instance, port, pid: process.pid, started, at: now, phase, webAt, webState, github:health.github?.state ?? 'unknown',
+        orchestratorModel: settings.eval.model?.model ?? '', activeDshSubagents,
         agent:runtime.configured() ? runtime.deployment.github.login : '', model:settings.executor.model?.model ?? '',
         running, open, ended:tickets.length-open, busy, threads, waiting, effects, agentBusy, review:paused && existsSync(hold) && readFileSync(hold,'utf8').trim() === 'needs-review' }
       writeFileSync(status + '.tmp', JSON.stringify(data))

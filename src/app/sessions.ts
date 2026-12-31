@@ -94,6 +94,16 @@ export class Sessions {
   private readonly agentDelivery: AgentDelivery
   /** Decorated agents mapped to their registered disposers and skill scope until the agent is disposed or `Sessions.dispose()` runs. */
   private readonly bindings = new Map<Agent, SessionBinding>()
+
+  /** Only local, ticket-bound subagents with a current running session are observable. */
+  activeSubagentModels(): string[] {
+    const models: string[] = []
+    for (const [agent, binding] of this.bindings) {
+      if (!binding.subagent || this.ctx.agents.get(agent.id) !== agent || agent.status !== 'running') continue
+      models.push(agent.options?.model ?? '')
+    }
+    return models
+  }
   private readonly retryHealth = new RetryHealth()
   private readonly ctx: Context
   /** Registers ordered `relay` and `notice` effect handlers that deliver to the main Session. */

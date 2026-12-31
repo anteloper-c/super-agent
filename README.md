@@ -34,6 +34,8 @@ Read the numbered documents in order; each builds only on the ones before it.
 
 ## Development
 
+Use English by default for code comments, commit messages, pull request descriptions and contributor documentation. Keep localized text in its target language.
+
 `pnpm check` runs the typecheck, the tests and the build.
 
 ## License
