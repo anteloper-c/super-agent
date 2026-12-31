@@ -1,5 +1,6 @@
 /** Pull request binding, lifecycle observation, and terminal IM notification helpers. */
 import { z } from 'zod'
+import { eligible, after } from '../history.ts'
 import { key, liveTicket, type Follow, type OutboundMessage, type ThreadFact, type Ticket } from '../core/index.ts'
 import type { Deployment } from '../deployment.ts'
 import { sameName } from '../infra/text.ts'
@@ -7,6 +8,7 @@ import type { SourceContext } from './host.ts'
 import { githubPage, SOURCE, UserSchema } from './github-trigger.ts'
 
 const PullSchema = z.looseObject({
+  number: z.number(),
   title: z.string().optional(), state: z.string(), html_url: z.string(), user: UserSchema,
   body: z.string().nullish(), created_at: z.string().optional(),
   merged: z.boolean().optional(), merged_at: z.string().nullish(), closed_at: z.string().nullish(), auto_merge: z.unknown().optional(),
@@ -14,7 +16,12 @@ const PullSchema = z.looseObject({
 })
 export type Pull = z.infer<typeof PullSchema> & { number: number }
 export const readPull = async (ctx: SourceContext, number: number, signal?: AbortSignal): Promise<Pull> =>
-  ({ ...await ctx.commands.withSignal(signal).api(PullSchema, `pulls/${number}`), number })
+  ctx.commands.withSignal(signal).api(PullSchema, `pulls/${number}`).then(pr => {
+    if (!eligible(ctx.deployment, pr, true, number)) throw new Error('PR outside the intake boundary')
+    if ((pr.merged || pr.state === 'closed') && !after(ctx.deployment.cutoverAt, pr.created_at, pr.merged ? pr.merged_at : pr.closed_at))
+      throw new Error('Missing or invalid PR terminal event time')
+    return pr
+  })
 const pullNumber = (thread: string): number | undefined => thread.startsWith(`${SOURCE}:`) ? Number(thread.slice(SOURCE.length + 1)) : undefined
 export const pullsOf = (ticket: Pick<Ticket, 'follows'>, open = false): number[] =>
   (ticket.follows ?? []).filter(item => !open || !item.closed).flatMap(item => pullNumber(item.thread) ?? [])

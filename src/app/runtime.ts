@@ -1,4 +1,5 @@
 /** Application composition root and lifecycle manager for dsh-superagent. */
+import { modelCatalog } from './desktop-api.ts'
 import { Service, type Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionId } from '@deepseek-ai/dsh-session'
@@ -10,7 +11,8 @@ import type {} from '@deepseek-ai/dsh-system-prompt'
 import type {} from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-skill'
 import type {} from '@deepseek-ai/dsh-subprocess'
-import { mkdirSync } from 'node:fs'
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { admit, utc, proven, after, firstRelease } from '../history.ts'
 import { join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
 import { Engine, key, reasonText, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
@@ -23,8 +25,9 @@ import type { SetupProblem } from '../setup.ts'
 import { DshExecutor, sourceTrigger, triggerMessage, workerSessionId } from '../executor/dsh.ts'
 import { ticketCard } from './cards.ts'
 import { MasterAssessor } from './assessment.ts'
-import { KV } from '../kv.ts'
+import { KV, record } from '../kv.ts'
 import { Store } from './store.ts'
+import { intakeHeld } from './local-control.ts'
 import { evalsHealth } from './views/overview.ts'
 import { TextCache } from './cache.ts'
 import { Effects } from './effects.ts'
@@ -33,6 +36,7 @@ import { registerHttp, type HttpHost } from './http.ts'
 import type { LinkTarget } from './views/records.ts'
 import { candidateCard, repliedTo, sourceLink, type LinkHost } from './links.ts'
 import { eventNotice, followupNotice } from './notices.ts'
+import { excludedGithubThread } from '../sources/github.ts'
 import { pullEndNotices } from '../sources/github-pull.ts'
 import { HealthBoard } from '../infra/health.ts'
 import { Outbox } from './outbox.ts'
@@ -86,6 +90,7 @@ export class Runtime extends Service implements SourceHost {
   private quiet = 0
   constructor(ctx: Context, readonly machine: Machine, restart: () => void) {
     super(ctx, 'orchestrator')
+    if (!(utc(machine.cutoverAt) <= Date.now())) throw new Error('Set an explicit UTC cutover before enabling Super-agent')
     const runtime = this
     // Lock the state directory before opening the database so another process cannot migrate or write concurrently.
     mkdirSync(machine.stateDir, { recursive: true, mode: 0o700 })
@@ -95,7 +100,42 @@ export class Runtime extends Service implements SourceHost {
     let opened: Store | undefined
     try {
       const report = (error: unknown) => { ctx.logger.warn('dsh-superagent: %s', String(error)) }
+      // Never adopt a legacy directory, even when it has a valid SQLite schema.
+      const marker = join(machine.stateDir, '.new-threads-v1')
+      const boundary = JSON.stringify([machine.stateDir, machine.cutoverAt])
+      const fresh = readdirSync(machine.stateDir).length === 0
+      if (fresh) writeFileSync(marker, boundary, { flag: 'wx', mode: 0o600 })
+      else if (readFileSync(marker, 'utf8') !== boundary) throw new Error('Use a fresh stateDir for this cutover')
       const store = opened = this.store = new Store(join(machine.stateDir, 'orchestrator.sqlite'), report)
+      const generation = record<string>('new-threads-v1')
+      if (fresh && process.platform === 'win32') {
+        // First boot only. Do not load a mutable settings file or touch any previous generation.
+        // Commit the disabled settings and the generation together, before Setup can probe an account.
+        store.atomic(() => {
+          if (store.get(KV.settings.revision) !== undefined) throw new Error('Refusing to overwrite existing settings')
+          store.saveSettings({
+            paused: true,
+            sources: {
+              github: { enabled: false, config: {
+                repository: '', cli: '', commandsOnly: true, observeIssues: false, observePulls: false,
+                observeComments: false, observeCi: false, pollSeconds: 60, failuresBeforeError: 3,
+              } },
+              feishu: { enabled: false, config: {} },
+            },
+            policy: { sources: { github: { allowed: [], bots: [] } } },
+            eval: { mode: 'off', model: null, timeoutSeconds: 120 },
+            executor: { maxWorkers: 1, directory: join(machine.stateDir, '..', 'work'), model: null, prepare: '', blockedCommands: [] },
+          })
+          store.set(generation, boundary)
+        })
+      } else if (fresh) store.set(generation, boundary)
+      if (store.get(generation) !== boundary) throw new Error('Unrecognized state generation')
+      // No automatic recovery of incomplete work, queued evaluations or unsent effects.
+      if (store.db.prepare(`SELECT 1 WHERE EXISTS(SELECT 1 FROM effect)
+        OR EXISTS(SELECT 1 FROM ticket WHERE open OR active)
+        OR EXISTS(SELECT 1 FROM thread WHERE active)
+        OR EXISTS(SELECT 1 FROM outbox WHERE value ->> '$.status' = 'pending')`).get())
+        throw new Error('Unfinished work requires offline reconciliation before restart')
       const setup = this.setup = new Setup({ context: ctx, machine, lifetime: this.lifetime, restart })
       const deployed = () => setup.configured()
         ? environmentOf({ deployment: setup.deployment, sources: this.sources, settings: store.settings() }) : undefined
@@ -135,6 +175,7 @@ export class Runtime extends Service implements SourceHost {
       const { assessor, executor } = this
       const policy = () => settingsPolicy(store.settings(), sources)
       const engine = this.engine = new Engine({ repo: store, scope: sources, policy, assessor, executor,
+        admit: trigger => setup.configured() && admit(runtime.intakeDeployment(), trigger),
         outbox, prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome), emit: event => {
           // Notify the main Session only about domain events it did not initiate itself.
           const notice = this.quiet ? undefined : eventNotice(event, id => store.tickets.get(id))
@@ -154,11 +195,26 @@ export class Runtime extends Service implements SourceHost {
       // Update the `evals` health entry on every pass if an evaluation failed as unavailable within the last hour.
       const evals = board.claim('evals', { state: 'ready', detail: 'No unavailable Eval in the last hour' })
       const evaluateDue = () => { engine.evaluateDue(); evals.set(evalsHealth(store)) }
-      const passes = this.passes = new Passes({ engine: { receive: trigger => engine.receive(trigger), evaluateDue }, effects,
+      // Both intake paths must reject before Engine.receive can persist or wake subscribers.
+      const receive = (trigger: Trigger): ReceiveResult => {
+        if (intakeHeld()) throw new Error('Local intake is on hold')
+        if (trigger.threads.some(ref => ref.source === 'github' && excludedGithubThread(setup, ref.id))
+          || (trigger.source === 'github' && excludedGithubThread(setup, trigger.meta.number))) return 'filtered'
+        return engine.receive(trigger)
+      }
+      const passes = this.passes = new Passes({ engine: { receive, evaluateDue }, effects,
         health: this.runtimeHealth, lifetime: this.lifetime, configured: () => setup.configured(), closing: () => this.closing() })
       this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },
-        get deployment() { return setup.deployment }, configured: () => setup.configured(),
-        get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, receive: trigger => passes.receive(trigger) }
+        get deployment() { return runtime.intakeDeployment() }, configured: () => setup.configured(),
+        get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, receive: trigger => passes.receive(trigger),
+        // Engine.receive nests a savepoint in this Store. No await or pass may separate
+        // the Source's checks and checkpoint writes from accepting the prepared Trigger.
+        receiveGuarded: prepare => store.atomic(() => {
+          if (runtime.closing()) throw new Error('Orchestrator is stopping')
+          const result = receive(prepare())
+          if (result === 'stored') store.afterCommit(() => passes.request())
+          return result
+        }) }
       this.toolHost = { context: ctx, engine, store, prompts, sessions, settings: this.settings, assessor, resources,
         get github() { return runtime.context({ kind: 'github', health: ['github'] }) },
         requestPass: () => { passes.request() }, sendReplies: () => outbox.sent(),
@@ -198,13 +254,55 @@ export class Runtime extends Service implements SourceHost {
   private closing(): boolean { return this.closingFlag }
   /** Hold evaluation, dispatch, and outbound delivery while paused or awaiting setup; sources still record incoming triggers. */
   private paused(): boolean { return !this.setup.configured() || this.store.settings().paused }
+  private release?: { revision: number; repository: string; cutoverAt: string }
+  private intakeBoundary(repository: string): string {
+    const { cutoverAt } = this.machine
+    if (process.platform !== 'win32') return cutoverAt
+    const revision = this.store.get(KV.settings.revision) ?? 0
+    if (this.release?.revision === revision && this.release.repository === repository) return this.release.cutoverAt
+    const time = firstRelease({ cutoverAt, repository }, revision, i => this.store.get(KV.settings.version(i)))
+    this.release = { revision, repository, cutoverAt: time }
+    return time
+  }
+  private intakeDeployment(): Deployment {
+    const d = this.setup.deployment
+    if (process.platform !== 'win32') return d
+    const settings = this.store.settings()
+    const gh = settings.sources.github
+    const live = !settings.paused && gh?.enabled === true && gh.config.commandsOnly === true && gh.config.repository === d.repository
+    return { ...d, cutoverAt: live ? this.intakeBoundary(d.repository) : '' }
+  }
   private async initialize(): Promise<void> {
-    // Register management HTTP routes before setup completes so operators can fix setup problems in the UI.
-    this.disposers.push(registerHttp(this.ctx, this.httpHost()))
+    // Completed tickets can wake on follow-ups. Validate their full intake provenance first.
+    const repository = record<string>('new-threads-repository')
+    const saved = this.store.get(repository)
+    const d = { cutoverAt: this.intakeBoundary(saved ?? ''), repository: saved ?? '' }
+    const accepted = new Set<string>()
+    const threads = new Set<string>()
+    for (const row of this.store.db.prepare('SELECT id,value FROM trigger').iterate()) {
+      const trigger = JSON.parse(String(row.value)) as Trigger
+      if (!saved || row.id !== trigger.id || !proven(d, trigger)) throw new Error('Unverified historical trigger')
+      accepted.add(trigger.id)
+      threads.add(trigger.channel!.thread)
+    }
+    for (const ticket of this.store.tickets.list()) {
+      if (!accepted.has(ticket.origin.triggerId) || !ticket.origin.triggerIds.every(id => accepted.has(id))
+        || !after(d.cutoverAt, ticket.createdAt, ticket.createdAt)
+        || ticket.assignments.some(a => !after(d.cutoverAt, ticket.createdAt, a.createdAt))
+        || ticket.inputs.some(input => 'triggerId' in input && !accepted.has(input.triggerId))
+        || ticket.follows?.some(f => !threads.has(f.thread)))
+        throw new Error('Unverified historical ticket')
+    }
     if (!await this.setup.run(this.store.settings())) {
+      if (saved) throw new Error('Resolve the original repository before reopening saved work')
+      this.disposers.push(registerHttp(this.ctx, this.httpHost()))
       this.runtimeHealth.set({ ...health('paused', 'setupPending'), at: now() })
       return
     }
+    const resolved = this.setup.deployment.repository
+    if (saved && saved !== resolved) throw new Error('Repository changed; use a new stateDir')
+    if (!saved) this.store.set(repository, resolved)
+    this.disposers.push(registerHttp(this.ctx, this.httpHost()))
     this.sessions.install()
     this.executor.install()
     await this.sessions.ensure(this.masterId, this.machine.stateDir, 'dsh-superagent orchestrator', 'orchestrator')
@@ -220,10 +318,11 @@ export class Runtime extends Service implements SourceHost {
     const runtime = this
     const { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks, setup, passes } = this
     return { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks,
+      get github() { return runtime.toolHost.github },
       get deployment() { return setup.deployment },
       get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem },
       configured: () => setup.configured(), links: () => runtime.links(), ticketEnvironment: ticket => runtime.ticketEnvironment(ticket),
-      checkSetup: () => { setup.check() }, requestPass: () => { passes.request() }, models: () => this.ctx.sessionController.modelCatalog() }
+      checkSetup: () => { setup.check() }, requestPass: () => { passes.request() }, models: () => modelCatalog(this.ctx) }
   }
   /** Idempotent stop; concurrent or repeated calls share the same shutdown promise. */
   stop(): Promise<void> { return this.stopping ??= this.shutdown() }

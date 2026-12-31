@@ -23,6 +23,8 @@ export const KV = {
   store: { schema: record<number>('schema') },
   /** Settings: current revision, per-block revision, and saved settings snapshots (including the current one). */
   settings: { revision: record<number>('settings-revision'),
+    githubCommandEpoch: record<number>('settings-github-command-epoch'),
+    githubBranchCiEpoch: record<number>('settings-github-branch-ci-epoch'),
     block: family<number, [block: SettingsSave]>('settings-block-revision:'),
     version: family<SettingsVersion, [revision: number]>('settings-version:') },
   /** Prompts: current revision and saved prompt versions. */

@@ -47,9 +47,10 @@ export const isHumanLogin = (user: { login: string; type?: string }): boolean =>
   !/\[bot\]$/.test(user.login) && (!user.type || user.type === 'User')
 /** Any of our delivery markers identifies output, even when a reply quotes a task command. */
 export const isSuperagentOutput = (body: string | null | undefined): boolean => /<!--\s*dsh-superagent\s*:/i.test(body ?? '')
+export const TASK_COMMAND = '/yuer07'
 /** A task command starts the first line, outside quoted text or code, and includes a non-empty request. */
 export const isTaskCommand = (body: string | null | undefined): boolean =>
-  /^\/yuer00(?:[ \t]+|\r?\n)(?=\s*\S)/.test(body ?? '') && !isSuperagentOutput(body)
+  !!body?.startsWith(TASK_COMMAND) && /^(?:[ \t]|\r?\n)\s*\S/.test(body.slice(TASK_COMMAND.length)) && !isSuperagentOutput(body)
 /** Formats an inline review comment's file:line and the trailing lines of its diff hunk, which GitHub ends at the commented line. */
 export function reviewPlace(comment: GithubComment): string {
   const line = comment.line ?? comment.original_line
@@ -82,13 +83,14 @@ export function commentTrigger(comment: GithubComment, ref: PullRef, kind: 'conv
       ...comment.path ? { path: comment.path, line: comment.line ?? comment.original_line ?? null } : {},
       ...comment.in_reply_to_id ? { inReplyTo: comment.in_reply_to_id } : {} } }
 }
+export const issueTriggerId = (number: number): string => key('github-issue', String(number))
 /**
  * Builds the trigger for a newly opened Issue's title and body.
  * The ID is the same as when Issue bodies were stored previously, so already-stored bodies are not ingested again.
  */
 export function issueTrigger(issue: Opened, agent: string, command = false): Trigger {
   const body = issue.body ?? ''
-  return { id: key('github-issue', String(issue.number)), source: SOURCE,
+  return { id: issueTriggerId(issue.number), source: SOURCE,
     threads: [{ source: SOURCE, id: String(issue.number) }], ...author(issue.user, agent, body, command), at: issue.created_at,
     text: `${issue.title}\n\n${body}`,
     ...((command && isTaskCommand(body)) || mentions(body, agent) ? { addressed: 'mention' as const } : {}),

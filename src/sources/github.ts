@@ -1,24 +1,27 @@
 /** GitHub source kind definition, notification and repository polling loops, and Cordis plugin entry. */
 import type { Context } from '@deepseek-ai/cordis'
-import { key, type Thread } from '../core/index.ts'
+import { key, type ReceiveResult, type Thread, type Trigger } from '../core/index.ts'
 import { sameName } from '../infra/text.ts'
 import { GithubAccountsSchema } from '../deployment.ts'
 import { CliError, validItems, type Tally } from '../infra/commands.ts'
 import { ciCounts, ciFact, ciFailures, ciSummary, githubThreadContext, pullChecks } from './github-read.ts'
-import { branchCiTrigger, ciTrigger, commentTrigger, CommentSchema, githubAddress, isHumanLogin, isSuperagentOutput, isTaskCommand, issueTrigger, IssueSchema, pullTrigger, SOURCE }
+import { branchCiTrigger, ciTrigger, commentTrigger, CommentSchema, githubAddress, githubPage, isHumanLogin, isSuperagentOutput,
+  isTaskCommand, issueTrigger, issueTriggerId, IssueSchema, pullTrigger, SOURCE, TASK_COMMAND }
   from './github-trigger.ts'
 import { githubLink, sendGithub } from './github-channel.ts'
-import type { GithubComment, PullRef } from './github-trigger.ts'
+import type { GithubComment, GithubIssue, PullRef } from './github-trigger.ts'
 import { observePull, pullsOf, readPull, type Pull } from './github-pull.ts'
 import { health, sourceContext, type Health, type SourceContext } from './host.ts'
-import { KV } from '../kv.ts'
+import { KV, type Key } from '../kv.ts'
 import { cursorAt, pause, POLL_HORIZON_MS, pollThreads as pollEach } from './poll.ts'
 import type { Localized, SourceKind } from './kind.ts'
 import { z } from 'zod'
+import { after, eligible, observed } from '../history.ts'
 
 export { commentTrigger, type GithubComment } from './github-trigger.ts'
 /** A notification of the agent account; `subject.url` is the API address of its Issue or PR. */
 const NotificationSchema = z.looseObject({
+  updated_at: z.string().optional(),
   repository: z.looseObject({ full_name: z.string() }), subject: z.looseObject({ url: z.string().nullish() }),
 })
 
@@ -28,6 +31,12 @@ const GithubConfigSchema = GithubAccountsSchema.extend({ pollSeconds: z.number()
   observeIssues: z.boolean().default(false), observePulls: z.boolean().default(false), observeComments: z.boolean().default(false),
   observeCi: z.boolean().default(false) }).strict()
 export type GithubConfig = z.infer<typeof GithubConfigSchema>
+
+/** Match the resolved repository and GitHub thread, never a comment ID or text mentioning #1. */
+export function excludedGithubThread(ctx: Pick<SourceContext, 'deployment'>, number: unknown): boolean {
+  return (number === 1 || number === '1') && sameName(ctx.deployment.repository, 'anteloper-c/Flinro')
+}
+
 const OBSERVED = { issues: 'observeIssues', pulls: 'observePulls', comments: 'observeComments', ci: 'observeCi' } as const
 type Scope = keyof typeof OBSERVED
 function scopeOf(meta: Record<string, unknown>): Scope | undefined {
@@ -49,7 +58,7 @@ export const githubKind: SourceKind<GithubConfig> = {
     { key: 'pollSeconds', type: 'number', advanced: true, min: 60, max: 3600, label: { zh: '轮询间隔 / 秒', en: 'Polling interval / seconds' }, hint: { zh: 'GitHub 要求更长间隔时以 GitHub 为准。', en: 'A longer interval requested by GitHub wins.' } },
     { key: 'failuresBeforeError', type: 'number', advanced: true, min: 1, max: 20, label: { zh: '连续失败几次后报告异常', en: 'Failed polls before reporting an error' }, hint: { zh: '单次网络中断会在下一次轮询时自动重试，不必报告。', en: 'A single network interruption is retried on the next poll and need not be reported.' } },
     { key: 'commandsOnly', type: 'switch', label: { zh: '只接收明确派单指令', en: 'Receive task commands only' },
-      hint: { zh: '仅接收允许名单中普通用户以 /yuer00 开头的首行指令，包括智能体自己的账号。自动轮询新 Issue 正文及 Issue/PR 评论，不依赖通知；PR 正文、输出标记和普通讨论不会派单。', en: 'Only allowed human accounts may send a request beginning with /yuer00 on its first line, including the agent account itself. Polls new Issue bodies and Issue/PR comments without relying on notifications. PR descriptions, marked output and ordinary discussion never dispatch work.' } },
+      hint: { zh: `仅接收允许名单中普通用户以 ${TASK_COMMAND} 开头的首行指令，包括智能体自己的账号。指令后用空格、制表符或换行隔开任务内容。自动轮询新 Issue 正文及 Issue/PR 评论，不依赖通知。PR 正文、输出标记和普通讨论不会派单。`, en: `Only allowed human accounts may send a request beginning with ${TASK_COMMAND} on its first line, including the agent account itself. Separate the command and request with a space, tab or line break. Polls new Issue bodies and Issue/PR comments without relying on notifications. PR descriptions, marked output and ordinary discussion never dispatch work.` } },
     { key: 'observeIssues', type: 'switch', label: { zh: '接收仓库里的新 Issue', en: 'Receive new Issues in the repository' },
       hint: { zh: '打开后，没有 @ 智能体的新 Issue 也会收到，由策略的接收表决定是否成为候选。从打开的时候开始，不读以前的。', en: 'New Issues that do not mention the agent are received too, and the Policy\'s admission table decides whether they become candidates. Starts when switched on; earlier ones are not read.' } },
     { key: 'observePulls', type: 'switch', label: { zh: '接收仓库里的新 PR', en: 'Receive new pull requests in the repository' },
@@ -82,7 +91,7 @@ export const githubKind: SourceKind<GithubConfig> = {
     { key: 'bots', type: 'rows', label: { zh: '评论可以成为候选的机器人', en: 'Bots whose comments may become candidates' },
       hint: { zh: '名单里的机器人账号（例如 dependabot[bot]）的评论在来源收到时成为推断的候选，交给评估：评论 @ 了智能体，或者打开了“接收仓库里的评论”。它们不能发起明确的请求，也不能停止工单；其他机器人的评论不接收。', en: 'A comment of a bot account on this list, such as dependabot[bot], becomes an inferred candidate for an assessment when the Source receives it: when it mentions the agent, or with Receive comments in the repository on. Such a comment never makes an explicit request or stops a ticket; other bots\' comments are not admitted.' },
       columns: [{ key: 'id', type: 'text', label: { zh: '账号', en: 'Account' }, pattern: '[A-Za-z0-9\\-]+(\\[bot\\])?' }] }],
-    explicit: { zh: '默认由名单里的账号在 Issue 或评论里 @ 智能体；开启“只接收明确派单指令”后，必须以 /yuer00 开始首行。', en: 'By default, a listed account mentions the agent in an Issue or comment. With task commands only enabled, the first line must begin with /yuer00.' },
+    explicit: { zh: `默认由名单里的账号在 Issue 或评论里 @ 智能体。开启“只接收明确派单指令”后，必须以 ${TASK_COMMAND} 开始首行。`, en: `By default, a listed account mentions the agent in an Issue or comment. With task commands only enabled, the first line must begin with ${TASK_COMMAND}.` },
     rows(stored) {
       const config = GithubConfigSchema.partial().parse(stored)
       const note = (observed: boolean | undefined) => observed ? { zh: '全部', en: 'All' } : { zh: '仅 @', en: '@ only' }
@@ -133,36 +142,66 @@ export function pollFailure(failures: number, threshold: number, error: unknown)
 async function watch(ctx: SourceContext, signal: AbortSignal): Promise<void> {
   let interval = 60
   let failures = 0
+  let failureEpoch: number | undefined
   await ctx.ready
   // Setup restarts dsh-superagent once it resolves the accounts; until then nothing is polled.
   if (!ctx.configured()) { ctx.report('github', health('paused', 'setupPending')); return }
   while (!signal.aborted) {
     const config = ctx.config<GithubConfig>(SOURCE)
+    let round: Round | undefined
     try {
-      if (config) interval = await pollRound(ctx, signal)
-      else ctx.report('github', health('paused', 'sourceOff'))
-      failures = 0
+      if (config) {
+        round = newRound(ctx, signal)
+        if (failureEpoch !== round.commandEpoch) {
+          failureEpoch = round.commandEpoch
+          failures = 0
+        }
+        interval = await runRound(ctx, round)
+        // Respect the server's polling interval even when this round no longer owns health.
+        if (!stopped(ctx, round)) failures = 0
+      } else {
+        ctx.report('github', health('paused', 'sourceOff'))
+        failures = 0
+      }
     } catch (error) {
-      failures += 1
-      const failed = pollFailure(failures, config?.failuresBeforeError ?? 1, error)
-      if (!signal.aborted && failed) ctx.report('github', failed)
+      if (!signal.aborted && (!round || !stopped(ctx, round))) {
+        failures += 1
+        const failed = pollFailure(failures, config?.failuresBeforeError ?? 1, error)
+        if (failed) ctx.report('github', failed)
+      }
     }
+    if (signal.aborted) return
     await pause(Math.max(interval, ctx.config<GithubConfig>(SOURCE)?.pollSeconds ?? 60) * 1000, signal)
   }
 }
 interface Round {
-  started: string; signal?: AbortSignal | undefined; commandsOnly: boolean
+  roots: Map<number, GithubIssue>
+  started: string; signal?: AbortSignal | undefined; commandsOnly: boolean; commandEpoch: number
+  observeCi: boolean; branchCiEpoch: number
   pulls: Map<number, Promise<Pull>>; read: Set<number>; failures: string[]; dropped: number[]; abandoned: number[]
   tally: Tally
 }
-const newRound = (ctx: SourceContext, signal?: AbortSignal): Round => ({ started: new Date().toISOString(), signal,
-  commandsOnly: ctx.config<GithubConfig>(SOURCE)?.commandsOnly ?? false, pulls: new Map(), read: new Set(),
-  failures: [], dropped: [], abandoned: [], tally: { skipped: 0 } })
-const stopped = (ctx: SourceContext, round: Round): boolean => {
+const commandEpoch = (ctx: SourceContext) => ctx.state.get(KV.settings.githubCommandEpoch) ?? 0
+const branchCiEpoch = (ctx: SourceContext) => ctx.state.get(KV.settings.githubBranchCiEpoch) ?? 0
+function newRound(ctx: SourceContext, signal?: AbortSignal): Round {
   const config = ctx.config<GithubConfig>(SOURCE)
-  return !!round.signal?.aborted || !config || config.commandsOnly !== round.commandsOnly
+  return { started: new Date().toISOString(), signal, commandEpoch: commandEpoch(ctx), commandsOnly: config?.commandsOnly ?? false,
+    observeCi: config?.observeCi ?? false, branchCiEpoch: branchCiEpoch(ctx), pulls: new Map(), read: new Set(),
+    roots: new Map(), failures: [], dropped: [], abandoned: [], tally: { skipped: 0 } }
 }
-export interface Retry { since: string; pr: boolean; failedAt?: string; attempts?: number }
+function branchCiChanged(ctx: SourceContext, round: Round): boolean {
+  return ctx.config<GithubConfig>(SOURCE)?.observeCi !== round.observeCi || branchCiEpoch(ctx) !== round.branchCiEpoch
+}
+const stopped = (ctx: SourceContext, round: Round): boolean => {
+  if (round.signal?.aborted) return true
+  const config = ctx.config<GithubConfig>(SOURCE)
+  return !config || config.commandsOnly !== round.commandsOnly || commandEpoch(ctx) !== round.commandEpoch
+}
+function requireCurrentRound(ctx: SourceContext, round: Round): void {
+  if (stopped(ctx, round)) throw new Error('The GitHub Source changed during the poll')
+}
+// Legacy retry rows have no notification timestamp. Discard them before any thread read.
+export interface Retry { notifiedAt?: string; since: string; pr: boolean; failedAt?: string; attempts?: number }
 const RETRY_WINDOW_MS = 24 * 3600_000
 /** True when GitHub returns HTTP 410 (Gone); HTTP 404 is retried because it can indicate revoked access to a private repository. */
 const deleted = (error: unknown): boolean => error instanceof CliError && error.code === 410
@@ -185,6 +224,24 @@ const STREAMS = [
   { id: 'comments', observed: (config: GithubConfig) => config.commandsOnly || config.observeComments, path: 'issues/comments?' },
   { id: 'review-comments', observed: (config: GithubConfig) => config.commandsOnly || config.observeComments, path: 'pulls/comments?' },
 ] as const
+// A legacy "commands" start belongs to a different parser. Treat a new spelling as a newly enabled
+// stream kind, keeping the GitHub read position while excluding messages from before this upgrade.
+const COMMAND_KIND = `commands:${TASK_COMMAND}`
+// A stop during notifications or an earlier stream must not shift a later stream's activation on restart.
+function startCommandStreams(ctx: SourceContext, round: Round): void {
+  ctx.atomic(() => {
+    for (const { id } of STREAMS) {
+      const key = KV.github.stream(id)
+      const stored = ctx.state.get(key)
+      const active = stored?.started?.[COMMAND_KIND]
+      if (active && stored?.since) continue
+      const start = active ?? round.started
+      // An ETag is valid only for its original read position.
+      ctx.state.set(key, { ...stored?.since ? stored : { since: start },
+        started: { ...stored?.started, [COMMAND_KIND]: start } })
+    }
+  })
+}
 /** Filter before receive: subscribed tickets get input before the evaluation gate, including follow-ups that resume work. */
 function acceptsMessage(ctx: SourceContext, item: Pick<GithubComment, 'user' | 'body'>, pullDescription = false): boolean {
   if (isSuperagentOutput(item.body)) return false
@@ -193,10 +250,115 @@ function acceptsMessage(ctx: SourceContext, item: Pick<GithubComment, 'user' | '
   return !pullDescription && isHumanLogin(item.user) && isTaskCommand(item.body)
     && ctx.allowedSender({ source: SOURCE, id: item.user.login })
 }
+/** Backfill may bridge a stream baseline, never the deployment cutover. Prior history protects existing work. */
+export const BackfillIssueSchema = z.strictObject({
+  repository: z.string().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/),
+  issue: z.int().positive(), confirm: z.string().regex(/^[a-f0-9]{32}$/).optional(),
+})
+export type BackfillIssueRequest = z.infer<typeof BackfillIssueSchema>
+// Zod 4's z.int() rejects unsafe Issue and author IDs on both reads, before
+// the preview or fingerprint can use a rounded JSON value. "User" is our local recovery policy.
+// Keep the more permissive UserSchema for ordinary polling and historical context.
+const BackfillIssueResponse = IssueSchema.extend({
+  id: z.int().positive().nullable().catch(null),
+  user: z.object({ login: z.string().min(1), type: z.literal('User'), id: z.int().positive() }).nullable().catch(null),
+})
+export type BackfillIssueResult =
+  | { status: 'preview'; url: string; author: string; authorId: number; title: string; body: string; createdAt: string; confirm: string }
+  | { status: 'unavailable' | 'known_thread' | 'ineligible' | 'changed' }
+  | { status: ReceiveResult; triggerId: string }
+
+function commandsEnabled(ctx: SourceContext, repository: string): boolean {
+  const config = ctx.config<GithubConfig>(SOURCE)
+  return !!config?.commandsOnly && ctx.configured() && sameName(config.repository, repository)
+    && sameName(ctx.deployment.repository, repository)
+}
+function commandBaseline(ctx: SourceContext): string | undefined {
+  const start = ctx.state.get(KV.github.stream('issues'))?.started?.[COMMAND_KIND]
+  if (start && z.iso.datetime().safeParse(start).success && Date.parse(start) <= Date.now()) return start
+}
+
+function issueHistory(ctx: SourceContext, number: number) {
+  const triggerId = issueTriggerId(number)
+  if (ctx.triggers.get(triggerId)) return { status: 'duplicate', triggerId } as const
+  const thread = `github:${number}`
+  if (ctx.threads.get(thread) || ctx.triggers.latest(thread)) return { status: 'known_thread' } as const
+  return undefined
+}
+
+class IssueIntakeRefused extends Error {
+  constructor(readonly status: 'known_thread' | 'unavailable') { super(status) }
+}
+
+class GuardedIntakeUnavailable extends Error {
+  constructor() { super('GitHub requires a host with transactional receiveGuarded support') }
+}
+function guardedIntake(ctx: SourceContext, prepare: () => Trigger): ReceiveResult {
+  if (typeof ctx.receiveGuarded !== 'function') throw new GuardedIntakeUnavailable()
+  return ctx.receiveGuarded(prepare)
+}
+
+// A command body can only open a conversation. A comment may have been accepted while
+// the Issue read was failing. Keep same-ID retries on the Engine's ordinary duplicate path.
+function receiveCommandIssue(ctx: SourceContext, issue: GithubIssue, epoch: number): ReceiveResult | 'known_thread' {
+  if (issueHistory(ctx, issue.number)?.status === 'known_thread') return 'known_thread'
+  try {
+    return guardedIntake(ctx, () => {
+      if (commandEpoch(ctx) !== epoch || !ctx.config<GithubConfig>(SOURCE)?.commandsOnly || !acceptsMessage(ctx, issue)) {
+        throw new IssueIntakeRefused('unavailable')
+      }
+      if (issueHistory(ctx, issue.number)?.status === 'known_thread') throw new IssueIntakeRefused('known_thread')
+      if (!eligible(ctx.deployment, issue, false)) throw new IssueIntakeRefused('unavailable')
+      return observed(ctx.deployment, issueTrigger(issue, ctx.deployment.github.login, true), issue, issue.created_at)
+    })
+  } catch (error) {
+    if (error instanceof IssueIntakeRefused && error.status === 'known_thread') return 'known_thread'
+    throw error
+  }
+}
+
+/** Preview and confirmation both read one current body. Never rewind a stream or deliver into a prior conversation. */
+export async function backfillIssue(ctx: SourceContext, request: BackfillIssueRequest): Promise<BackfillIssueResult> {
+  const { repository, issue: number, confirm } = BackfillIssueSchema.parse(request)
+  if (typeof ctx.receiveGuarded !== 'function' || !commandsEnabled(ctx, repository)) return { status: 'unavailable' }
+  if (excludedGithubThread(ctx, number)) return { status: 'ineligible' }
+  const triggerId = issueTriggerId(number)
+  const seen = issueHistory(ctx, number)
+  if (seen) return seen
+  const epoch = commandEpoch(ctx)
+  const start = commandBaseline(ctx)
+  if (!start) return { status: 'unavailable' }
+  const response = await ctx.commands.api(BackfillIssueResponse, `issues/${number}`)
+  if (!commandsEnabled(ctx, repository) || commandEpoch(ctx) !== epoch || commandBaseline(ctx) !== start) return { status: 'unavailable' }
+  if (!response.user || response.id === null) return { status: 'ineligible' }
+  const issue = { ...response, user: response.user, id: response.id }
+  if (!eligible(ctx.deployment, issue, false, number) || !sameName(issue.html_url, githubPage(repository, number))
+    || issue.state !== 'open' || issue.pull_request || !z.iso.datetime().safeParse(issue.created_at).success
+    || Date.parse(issue.created_at) >= Date.parse(start) || sameName(issue.user.login, 'ghost')
+    || !issue.body || !acceptsMessage(ctx, issue)) return { status: 'ineligible' }
+  // An ordinary poll or another confirmation may have claimed the thread during the API read.
+  const raced = issueHistory(ctx, number)
+  if (raced) return raced
+  const snapshot = key('github-backfill', String(epoch), start, String(issue.id), issue.html_url, issue.created_at,
+    issue.user.login, String(issue.user.id), issue.title, issue.body)
+  if (!confirm) return { status: 'preview', url: issue.html_url, author: issue.user.login, authorId: issue.user.id, title: issue.title,
+    body: issue.body, createdAt: issue.created_at, confirm: snapshot }
+  if (confirm !== snapshot) return { status: 'changed' }
+  try {
+    const status = receiveCommandIssue(ctx, issue, epoch)
+    if (status === 'known_thread') return { status }
+    if (status === 'stored') nameThread(ctx, number, issue.title)
+    return { status, triggerId }
+  } catch (error) {
+    if (error instanceof GuardedIntakeUnavailable || error instanceof IssueIntakeRefused) return { status: 'unavailable' }
+    throw error
+  }
+}
+
 /** Notification and subscribed-thread reads use the same command-mode baseline as repository polling. */
 function inputSince(ctx: SourceContext, since: string, round: Round, stream: string): number {
-  const commandStart = ctx.config<GithubConfig>(SOURCE)?.commandsOnly
-    ? ctx.state.get(KV.github.stream(stream))?.started?.commands ?? round.started : since
+  const commandStart = round.commandsOnly
+    ? ctx.state.get(KV.github.stream(stream))?.started?.[COMMAND_KIND] ?? round.started : since
   return Math.max(Date.parse(since), Date.parse(commandStart))
 }
 /** Polls repository-wide streams (new Issues/PRs, comments, default-branch CI); each stream reads from when it was switched on, resets when switched off, and fails independently. */
@@ -209,14 +371,18 @@ async function pollRepository(ctx: SourceContext, round: Round): Promise<void> {
     try { await readStream(ctx, round, stream.id, stream.path, config) }
     catch (error) { if (!stopped(ctx, round)) round.failures.push(`${stream.id}: ${String(error)}`) }
   }
+  if (stopped(ctx, round) || branchCiChanged(ctx, round)) return
   // When CI observation is turned off, clear the failure baseline but preserve the revision counter so future triggers have unique IDs.
-  if (config.commandsOnly || !config.observeCi) {
-    const seen = ctx.state.get(KV.github.branchCi)
-    ctx.state.set(KV.github.branchCi, seen && { revision: seen.revision })
+  if (round.commandsOnly || !round.observeCi) {
+    ctx.atomic(() => {
+      if (stopped(ctx, round) || branchCiChanged(ctx, round)) return
+      const seen = ctx.state.get(KV.github.branchCi)
+      if (seen) ctx.state.set(KV.github.branchCi, { revision: seen.revision })
+    })
     return
   }
   try { await pollBranchCi(ctx, round) }
-  catch (error) { if (!stopped(ctx, round)) round.failures.push(`default branch CI: ${String(error)}`) }
+  catch (error) { if (!stopped(ctx, round) && !branchCiChanged(ctx, round)) round.failures.push(`default branch CI: ${String(error)}`) }
 }
 /**
  * Polls one repository-wide event stream (oldest first) since its cursor and steps the cursor to five seconds before the
@@ -228,7 +394,7 @@ async function readStream(ctx: SourceContext, round: Round, id: string, path: st
   const name = KV.github.stream(id)
   const stored = ctx.state.get(name)
   const kinds = [...id === 'issues' ? [...config.observeIssues ? ['issues'] : [], ...config.observePulls ? ['pulls'] : []]
-    : config.observeComments ? ['comments'] : [], ...config.commandsOnly ? ['commands'] : []]
+    : config.observeComments ? ['comments'] : [], ...config.commandsOnly ? [COMMAND_KIND] : []]
   const before = typeof stored?.started === 'object' ? stored.started : {}
   const started: Record<string, string> = Object.fromEntries(kinds.map(kind => [kind, before[kind] ?? round.started]))
   const horizon = Math.floor((Date.parse(round.started) - POLL_HORIZON_MS) / 3_600_000) * 3_600_000
@@ -244,31 +410,46 @@ async function readStream(ctx: SourceContext, round: Round, id: string, path: st
     throw error
   }
   const { headers, body } = included(raw)
-  if (stopped(ctx, round)) throw new Error('The GitHub Source changed during the poll')
+  requireCurrentRound(ctx, round)
   const items = validItems(ListedSchema, z.array(z.unknown()).parse(JSON.parse(body)), round.tally)
   const { login } = ctx.deployment.github
   const fresh = (at: string | null | undefined, kind: string) =>
     kind in started && Date.parse(at ?? '') >= Math.max(Date.parse(started[kind]!), horizon)
   for (const item of items) {
     // Stopping mid-stream aborts before advancing the cursor so unread items are retried.
-    if (stopped(ctx, round)) throw new Error('The GitHub Source stopped during the poll')
+    requireCurrentRound(ctx, round)
     if (id === 'issues') {
       const issue = IssueSchema.safeParse(item)
-      const pr = issue.success && !!issue.data.pull_request
-      if (!issue.success || !fresh(issue.data.created_at, config.commandsOnly ? 'commands' : pr ? 'pulls' : 'issues')
+      if (!issue.success || excludedGithubThread(ctx, issue.data.number)) continue
+      const pr = !!issue.data.pull_request
+      if (!eligible(ctx.deployment, issue.data, pr)) continue
+      if (!fresh(issue.data.created_at, config.commandsOnly ? COMMAND_KIND : pr ? 'pulls' : 'issues')
         || !acceptsMessage(ctx, issue.data, pr)) continue
-      await ctx.receive(pr ? pullTrigger(issue.data, login, config.commandsOnly) : issueTrigger(issue.data, login, config.commandsOnly))
+      if (config.commandsOnly && !pr) receiveCommandIssue(ctx, issue.data, round.commandEpoch)
+      else await ctx.receive(observed(ctx.deployment, pr ? pullTrigger(issue.data, login, config.commandsOnly) : issueTrigger(issue.data, login, config.commandsOnly), issue.data, issue.data.created_at))
+      requireCurrentRound(ctx, round)
       nameThread(ctx, issue.data.number, issue.data.title)
       continue
     }
     const number = Number(/\/(?:issues|pulls)\/(\d+)$/.exec((id === 'comments' ? item.issue_url : item.pull_request_url) ?? '')?.[1])
-    if (!number || !fresh(item.updated_at ?? item.created_at, config.commandsOnly ? 'commands' : 'comments') || !acceptsMessage(ctx, item)) continue
-    const isPr = id === 'review-comments' || /\/pull\//.test(item.html_url ?? '')
+    if (!number || excludedGithubThread(ctx, number)) continue
+    if (!fresh(item.updated_at ?? item.created_at, config.commandsOnly ? COMMAND_KIND : 'comments') || !acceptsMessage(ctx, item)) continue
+    const link = id === 'comments' ? item.issue_url : item.pull_request_url
+    const expected = 'https://api.github.com/repos/' + ctx.deployment.repository + (id === 'comments' ? '/issues/' : '/pulls/') + number
+    if (link?.toLowerCase() !== expected.toLowerCase() || !item.html_url || !after(ctx.deployment.cutoverAt, item.created_at, item.created_at)) continue
+    let root = round.roots.get(number)
+    if (!root) {
+      root = await ctx.commands.withSignal(round.signal).api(IssueSchema, `issues/${number}`)
+      requireCurrentRound(ctx, round)
+      round.roots.set(number, root)
+    }
+    const isPr = !!root.pull_request
+    if (!eligible(ctx.deployment, root, isPr, number) || (id === 'review-comments' && !isPr)) continue
     const ref = { number, isPr, ...item.html_url ? { url: item.html_url } : {} }
     const trigger = commentTrigger(item, ref, id === 'comments' ? 'conversation' : 'inline', login, config.commandsOnly)
-    if (trigger.text) await ctx.receive(trigger)
+    if (trigger.text) await ctx.receive(observed(ctx.deployment, trigger, root, item.created_at))
   }
-  if (stopped(ctx, round)) throw new Error('The GitHub Source changed during the poll')
+  requireCurrentRound(ctx, round)
   const newest = Math.max(...items.map(item => Date.parse(item.updated_at ?? '')).filter(Number.isFinite))
   const moved = Number.isFinite(newest) ? cursorAt(new Date(newest).toISOString()) : since
   const next = Date.parse(moved) > Date.parse(since) ? moved : since
@@ -276,13 +457,34 @@ async function readStream(ctx: SourceContext, round: Round, id: string, path: st
   // The ETag belongs to this request, which the next round repeats only while the cursor stays unchanged.
   ctx.state.set(name, { since: next, started, ...etag && next === since ? { etag } : {} })
 }
+// CI Trigger IDs use the revision. Never attach a new observation to an ID already
+// occupied by an older, separately committed Trigger with an unknown checkpoint.
+function commitCi<V extends { revision: number }>(ctx: SourceContext, round: Round, name: Key<V>,
+  previous: V | undefined, next: V, trigger?: Trigger): void {
+  const checkpoint = () => {
+    requireCurrentRound(ctx, round)
+    if (name === KV.github.branchCi && (round.commandsOnly || !round.observeCi || branchCiChanged(ctx, round))) {
+      throw new Error('Default branch CI observation changed during the poll')
+    }
+    if (JSON.stringify(ctx.state.get(name)) !== JSON.stringify(previous)) throw new Error('GitHub CI checkpoint changed during the poll')
+    ctx.state.set(name, next)
+  }
+  if (!trigger) return ctx.atomic(checkpoint)
+  guardedIntake(ctx, () => {
+    if (ctx.triggers.get(trigger.id)) throw new Error('GitHub CI revision already recorded without a matching checkpoint')
+    checkpoint()
+    return trigger
+  })
+}
 /** Polls default-branch CI checks, emitting a trigger only when the set of failing checks changes after the initial baseline. */
 async function pollBranchCi(ctx: SourceContext, round: Round): Promise<void> {
+  const previous = ctx.state.get(KV.github.branchCi)
   const commands = ctx.commands.withSignal(round.signal)
   const { default_branch: branch } = await commands.api(z.looseObject({ default_branch: z.string() }), '')
   const head = await commands.api(z.looseObject({ sha: z.string() }), `commits/${encodeURIComponent(branch)}`)
   const snapshot = await pullChecks(commands, head.sha, round.tally)
-  const previous = ctx.state.get(KV.github.branchCi)
+  requireCurrentRound(ctx, round)
+  if (branchCiChanged(ctx, round)) return
   // The first observation after switching on or renaming the default branch establishes the baseline.
   const known = previous?.branch === branch ? previous.failures : undefined
   const failures = ciFailures(snapshot)
@@ -294,10 +496,10 @@ async function pollBranchCi(ctx: SourceContext, round: Round): Promise<void> {
     revision += 1
     const summary = ciSummary(snapshot, branch, `github/commits/${head.sha}/checks`)
     const url = `https://github.com/${ctx.deployment.repository}/commit/${head.sha}`
-    await ctx.receive(branchCiTrigger(branch, head.sha, revision, summary, url))
+    commitCi(ctx, round, KV.github.branchCi, previous, { branch, failures: now, revision },
+      branchCiTrigger(branch, head.sha, revision, summary, url))
     ctx.threads.describe(`github:ci:${branch}`, { label: `CI on ${branch}`, facts: { ci: ciFact(counts) } })
-  }
-  ctx.state.set(KV.github.branchCi, { branch, failures: now, revision })
+  } else commitCi(ctx, round, KV.github.branchCi, previous, { branch, failures: now, revision })
 }
 /**
  * One polling round: notifications, then observed repository streams, then the PRs of open tickets with their CI, then
@@ -307,14 +509,19 @@ async function pollBranchCi(ctx: SourceContext, round: Round): Promise<void> {
  * @returns the polling interval requested by GitHub, in seconds.
  */
 export async function pollRound(ctx: SourceContext, signal?: AbortSignal): Promise<number> {
-  const round = newRound(ctx, signal)
+  return runRound(ctx, newRound(ctx, signal))
+}
+async function runRound(ctx: SourceContext, round: Round): Promise<number> {
+  const { signal } = round
+  if (stopped(ctx, round)) return 60
+  if (round.commandsOnly) startCommandStreams(ctx, round)
   const notified = await pollNotifications(ctx, round).then(value => ({ value }), (error: unknown) => ({ error }))
   await pollRepository(ctx, round)
   await pollTicketPulls(ctx, signal, round)
   await pollThreads(ctx, signal, round)
+  if (stopped(ctx, round)) return 'error' in notified ? 60 : notified.value.interval
   if ('error' in notified) throw notified.error
   const { count, interval } = notified.value
-  if (signal?.aborted) return interval
   if (round.failures.length) throw new Error(`${round.failures.length} GitHub reads failed: ${round.failures.slice(0, 3).join('; ')}`)
   const named = (numbers: number[]) => [...new Set(numbers)].sort((a, b) => a - b).map(number => `#${number}`).join(', ')
   const dropped = (round.dropped.length ? `; deleted on GitHub: ${named(round.dropped)}` : '')
@@ -345,20 +552,27 @@ async function pollNotifications(ctx: SourceContext, round: Round): Promise<{ co
   // Failed items from the previous round run first, followed by newly notified items in chronological order; each is read once.
   const items = new Map(Object.entries(retries).map(([number, retry]) => [Number(number), retry]))
   for (const notification of notifications.reverse()) {
-    if (!sameName(notification.repository.full_name, repository)) continue
+    if (!sameName(notification.repository.full_name, repository) || !notification.updated_at
+      || !after(ctx.deployment.cutoverAt, notification.updated_at, notification.updated_at)) continue
     const address = githubAddress(notification.subject.url ?? '', repository)
     if (!address || address.discussion || items.has(address.number)) continue
     const { number, pr } = address
-    items.set(number, { since: [state.get(KV.github.cursor(number)) ?? since, since].sort().at(-1)!, pr })
+    items.set(number, { notifiedAt: notification.updated_at, since: [state.get(KV.github.cursor(number)) ?? since, since].sort().at(-1)!, pr })
   }
   for (const [number, item] of items) {
     if (stopped(ctx, round)) return { count: notifications.length, interval }
+    if (excludedGithubThread(ctx, number) || !item.notifiedAt || !after(ctx.deployment.cutoverAt, item.notifiedAt, item.notifiedAt)) {
+      delete retries[number]
+      continue
+    }
     round.read.add(number)
     try {
       await readNotified(ctx, round, number, item)
       delete retries[number]
     } catch (error) {
       if (stopped(ctx, round)) return { count: notifications.length, interval }
+      // A missing host capability cannot be resolved by expiring a per-thread retry.
+      if (error instanceof GuardedIntakeUnavailable) throw error
       const retry = { ...item, failedAt: item.failedAt ?? round.started, attempts: (item.attempts ?? 0) + 1 }
       // Abandon notification retries after 24 hours of failures so a permanently unreadable thread does not hold source health in error; its cursor stays so a later notification or thread poll still reads what was missed.
       const abandoned = Date.parse(round.started) - Date.parse(retry.failedAt) >= RETRY_WINDOW_MS
@@ -375,7 +589,9 @@ async function readNotified(ctx: SourceContext, round: Round, number: number, it
   let isPr = item.pr
   if (!isPr) {
     const issue = await ctx.commands.withSignal(round.signal).api(IssueSchema, `issues/${number}`)
-    if (stopped(ctx, round)) throw new Error('The GitHub Source changed during the poll')
+    requireCurrentRound(ctx, round)
+    if (excludedGithubThread(ctx, issue.number) || !eligible(ctx.deployment, issue, !!issue.pull_request, number)
+      || !after(ctx.deployment.cutoverAt, issue.created_at, item.notifiedAt)) return
     // `issues/<n>` also returns PRs with `pull_request` set; handle them in the PR branch below.
     isPr = !!issue.pull_request
     if (!isPr) {
@@ -383,76 +599,91 @@ async function readNotified(ctx: SourceContext, round: Round, number: number, it
       // A mention added by a later edit to the body is not read: only the author can be the actor of the body.
       const { login } = ctx.deployment.github
       const opened = Date.parse(issue.created_at) >= inputSince(ctx, since, round, 'issues') && acceptsMessage(ctx, issue)
-      if (opened) await ctx.receive(issueTrigger(issue, login, ctx.config<GithubConfig>(SOURCE)?.commandsOnly))
-      await intakeComments(ctx, { number, isPr: false, url: issue.html_url }, since, round)
+      if (opened && round.commandsOnly) receiveCommandIssue(ctx, issue, round.commandEpoch)
+      else if (opened) await ctx.receive(observed(ctx.deployment, issueTrigger(issue, login), issue, issue.created_at))
+      await intakeComments(ctx, { number, isPr: false, url: issue.html_url }, since, round, issue)
+      requireCurrentRound(ctx, round)
       nameThread(ctx, number, issue.title)
     }
   }
   if (isPr) {
-    const pr = await pull(ctx, round, number)
-    if (stopped(ctx, round)) throw new Error('The GitHub Source changed during the poll')
+    const pr = await pull(ctx, round, number, item.notifiedAt)
+    requireCurrentRound(ctx, round)
     // Emit a PR description trigger for PRs opened since the cursor; its ID is the same as the one produced by the repository PR stream.
     const { login } = ctx.deployment.github
     if (pr.created_at && Date.parse(pr.created_at) >= inputSince(ctx, since, round, 'issues') && acceptsMessage(ctx, pr, true)) {
       const opened = { number, title: pr.title ?? '', body: pr.body, user: pr.user, created_at: pr.created_at, html_url: pr.html_url }
-      await ctx.receive(pullTrigger(opened, login, ctx.config<GithubConfig>(SOURCE)?.commandsOnly))
+      await ctx.receive(observed(ctx.deployment, pullTrigger(opened, login, round.commandsOnly), pr, pr.created_at))
     }
-    await intakeComments(ctx, { number, isPr: true, url: pr.html_url, prAuthor: pr.user.login }, since, round)
+    await intakeComments(ctx, { number, isPr: true, url: pr.html_url, prAuthor: pr.user.login }, since, round, pr)
+    requireCurrentRound(ctx, round)
     if (pr.title) nameThread(ctx, number, pr.title)
   }
-  if (stopped(ctx, round)) throw new Error('The GitHub Source changed during the poll')
+  requireCurrentRound(ctx, round)
   ctx.state.set(KV.github.cursor(number), cursorAt(round.started))
   ctx.threads.patch(`github:${number}`, { pollError: undefined })
 }
 /** Reads and observes a PR at most once per polling round. */
-function pull(ctx: SourceContext, round: Round, number: number): Promise<Pull> {
+function pull(ctx: SourceContext, round: Round, number: number, notification?: string): Promise<Pull> {
   let read = round.pulls.get(number)
   if (!read) {
-    read = readPull(ctx, number, round.signal).then(async pr => { await observePull(ctx, pr); return pr })
+    read = readPull(ctx, number, round.signal).then(async pr => {
+      requireCurrentRound(ctx, round)
+      if (notification && !after(ctx.deployment.cutoverAt, pr.created_at, notification))
+        throw new Error('Notification predates the PR')
+      await observePull(ctx, pr)
+      return pr
+    })
     round.pulls.set(number, read)
   }
   return read
 }
-async function intakeComments(ctx: SourceContext, ref: PullRef, since: string, round: Round): Promise<void> {
+async function intakeComments(ctx: SourceContext, ref: PullRef, since: string, round: Round, root: GithubIssue | Pull): Promise<void> {
+  if (!eligible(ctx.deployment, root, ref.isPr, ref.number)) return
   const commands = ctx.commands.withSignal(round.signal)
   const { login } = ctx.deployment.github
   const kinds = ref.isPr ? ['conversation', 'inline', 'review'] as const : ['conversation'] as const
   for (const kind of kinds) {
+    requireCurrentRound(ctx, round)
     const suffix = `&since=${encodeURIComponent(since)}`
     const path = kind === 'conversation' ? `issues/${ref.number}/comments?per_page=100${suffix}` : kind === 'inline' ? `pulls/${ref.number}/comments?per_page=100${suffix}` : `pulls/${ref.number}/reviews?per_page=100`
     const comments = await commands.pages(CommentSchema, path, round.tally)
     for (const comment of comments) {
       // Stopping mid-read throws so the thread's cursor stays where it was.
-      if (stopped(ctx, round)) throw new Error('The GitHub Source stopped during the poll')
+      requireCurrentRound(ctx, round)
       const timestamp = Date.parse(comment.updated_at ?? comment.submitted_at ?? comment.created_at ?? '')
       if (!Number.isFinite(timestamp) || timestamp < inputSince(ctx, since, round, kind === 'inline' ? 'review-comments' : 'comments')) continue
       if (!acceptsMessage(ctx, comment)) continue
       // A review decision without a body still reaches the ticket: a worker may be waiting for that approval.
-      const trigger = commentTrigger(comment, ref, kind, login, ctx.config<GithubConfig>(SOURCE)?.commandsOnly)
-      if (trigger.text) await ctx.receive(trigger)
+      const trigger = commentTrigger(comment, ref, kind, login, round.commandsOnly)
+      if (trigger.text && comment.html_url) await ctx.receive(observed(ctx.deployment, trigger, root, comment.created_at))
     }
   }
-  if (stopped(ctx, round)) throw new Error('The GitHub Source changed during the poll')
+  requireCurrentRound(ctx, round)
 }
 export async function pollTicketPulls(ctx: SourceContext, signal?: AbortSignal, round = newRound(ctx, signal)): Promise<void> {
   const numbers = [...new Set(ctx.tickets.open().flatMap(ticket => pullsOf(ticket, true)))]
   for (const number of numbers) {
     if (stopped(ctx, round)) return
+    if (excludedGithubThread(ctx, number)) continue
     try {
       const pr = await pull(ctx, round, number)
+      requireCurrentRound(ctx, round)
       if (pr.state !== 'closed' && !pr.merged) await pollChecks(ctx, round, number, pr)
     } catch (error) { if (!stopped(ctx, round)) failed(ctx, round, number, error) }
   }
 }
 /** Polls a PR's CI checks; only changes after the first baseline observation become Triggers. */
 async function pollChecks(ctx: SourceContext, round: Round, number: number, pr: Pull): Promise<void> {
+  const name = KV.github.ci(number)
+  const previous = ctx.state.get(name)
   const snapshot = await pullChecks(ctx.commands.withSignal(round.signal), pr.head.sha, round.tally)
+  requireCurrentRound(ctx, round)
   const fingerprint = key(JSON.stringify(snapshot))
-  const previous = ctx.state.get(KV.github.ci(number))
   if (previous?.fingerprint === fingerprint) return
   const revision = previous ? previous.revision + 1 : 0
-  if (previous) await ctx.receive(ciTrigger(pr, revision, ciSummary(snapshot, `PR #${number}`, `github/pulls/${number}/checks`)))
-  ctx.state.set(KV.github.ci(number), { fingerprint, revision })
+  const trigger = previous && ciTrigger(pr, revision, ciSummary(snapshot, `PR #${number}`, `github/pulls/${number}/checks`))
+  commitCi(ctx, round, name, previous, { fingerprint, revision }, trigger)
   ctx.threads.describe(`github:${number}`, { facts: { ci: ciFact(ciCounts(snapshot)) } })
 }
 function nameThread(ctx: SourceContext, number: number, title: string): void {
@@ -468,7 +699,7 @@ export async function pollThreads(ctx: SourceContext, signal?: AbortSignal, roun
       if (deleted(error)) round.dropped.push(Number(thread.ref.id)); else round.failures.push(`${thread.key}: ${String(error)}`)
       throw error
     }
-  }, thread => round.read.has(Number(thread.ref.id)))
+  }, thread => excludedGithubThread(ctx, Number(thread.ref.id)) || round.read.has(Number(thread.ref.id)))
 }
 async function pollThread(ctx: SourceContext, round: Round, thread: Thread): Promise<void> {
   // The default branch's CI Thread has no Issue or PR to read; its CI arrives as Triggers.
@@ -476,17 +707,20 @@ async function pollThread(ctx: SourceContext, round: Round, thread: Thread): Pro
   const number = Number(thread.ref.id)
   if (!number) throw new Error('Subscribed thread has no GitHub issue or PR number')
   round.read.add(number)
+  const issue = await ctx.commands.withSignal(round.signal).api(IssueSchema, `issues/${number}`)
+  requireCurrentRound(ctx, round)
+  if (!eligible(ctx.deployment, issue, !!issue.pull_request, number)) return
   if (typeof thread.meta.isPr !== 'boolean' || typeof thread.meta.title !== 'string') {
-    const issue = await ctx.commands.withSignal(round.signal).api(IssueSchema, `issues/${number}`)
     ctx.threads.patch(thread.key, { number, isPr: !!issue.pull_request, url: issue.html_url })
     if (issue.title) nameThread(ctx, number, issue.title)
     thread = ctx.threads.get(thread.key) ?? thread
   }
   const checkpoint = KV.github.cursor(number)
   const since = ctx.state.get(checkpoint) ?? thread.createdAt
-  if (thread.meta.isPr === true) {
+  if (issue.pull_request) {
     const pr = await pull(ctx, round, number)
-    await intakeComments(ctx, { number, isPr: true, url: pr.html_url, prAuthor: pr.user.login }, since, round)
-  } else await intakeComments(ctx, { number, isPr: false }, since, round)
+    await intakeComments(ctx, { number, isPr: true, url: pr.html_url, prAuthor: pr.user.login }, since, round, pr)
+  } else await intakeComments(ctx, { number, isPr: false }, since, round, issue)
+  requireCurrentRound(ctx, round)
   ctx.state.set(checkpoint, cursorAt(round.started))
 }

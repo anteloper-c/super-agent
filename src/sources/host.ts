@@ -40,8 +40,11 @@ export interface SourceContext {
   config<C extends Record<string, unknown>>(kind: string): C | undefined
   /** Whether this actor is on the current Source policy's allowed list; checked before input reaches subscribed workers. */
   allowedSender(actor: ActorRef): boolean
-  /** Ingests a trigger into the Engine and schedules the next evaluation pass; callers should await completion before advancing read cursors. */
+  /** Await acceptance before advancing read cursors. */
   receive(trigger: Trigger): ReceiveResult | Promise<ReceiveResult>
+  /** Call prepare once inside the same synchronous transaction as intake. Its state writes
+   * roll back on failure. Schedule evaluation only after commit. Never emulate with receive. */
+  receiveGuarded?(prepare: () => Trigger): ReceiveResult
   atomic<T>(work: () => T): T
   /** Source-scoped KV records (such as read cursors); setting `undefined` removes an entry. */
   state: { get<V>(key: Key<V>): V | undefined; set<V>(key: Key<V>, value: V | undefined): void; keys<V>(family: Family<V, never>): Key<V>[] }

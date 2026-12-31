@@ -181,7 +181,14 @@ export class Settings {
     const notified = [...effects.keys()]
     store.atomic(() => {
       store.saveSettings(SettingsSchema.parse(settings), { source: origin, block, policyVersion: after, policyChanged: before !== after, notified })
-      if (origin !== 'tool') sessions.notify(...settingsNotice(block, changedPaths(old, settings)))
+      // Before first binding no main session exists. A queued settings notice would survive
+      // the setup restart, where the strict unfinished-work check must still reject every effect.
+      const initialPanel = process.platform === 'win32' && origin === 'panel' && !this.host.setup.configured()
+        && old.paused && settings.paused && !old.sources.github?.config.repository && !old.sources.github?.config.cli
+        && old.sources.github?.enabled === false && settings.sources.github?.enabled === false
+        && Object.values(old.sources).every(source => !source.enabled)
+        && Object.values(settings.sources).every(source => !source.enabled)
+      if (origin !== 'tool' && !initialPanel) sessions.notify(...settingsNotice(block, changedPaths(old, settings)))
       if (before !== after) engine.policyChanged(before, after, effects)
     })
     // Rewrite worker command shims immediately when `blockedCommands` changes.

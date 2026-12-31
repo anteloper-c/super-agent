@@ -1,0 +1,52 @@
+# Windows desktop CLI integration
+
+This branch contains the Super-agent plugin and its Windows Worker launcher.
+It does not distribute a DSH runtime, a tray application or a configured instance.
+
+## Building the plugin
+
+Use the pinned development dependencies in the checkout. On Windows, run the
+following from the repository root with the .NET Framework x64 compiler available.
+
+    pnpm typecheck
+    pnpm build
+    .\windows\Build-WorkerShim.ps1
+
+The JS build can empty lib, so compile the helper last. Include lib (with
+worker-shim.exe), package.json, cordis.patch.yml, locale, prompts, skills,
+README.md and LICENSE in the plugin directory. Provide proper-lockfile and zod
+at the pinned versions. Resolve DSH peers from the selected host. Do not mix
+standalone DSH packages with the desktop runtime.
+
+The desktop candidate targets the 0.3.0-rc.4 CLI shipped under
+resources\runtime\cli\bin\dsh.cmd. The host selects the model catalog and
+session history interfaces at runtime. The old API is still supported.
+A candidate profile uses @deepseek-ai/dsh-base, @deepseek-ai/dsh-web-app and
+dsh-superagent. Check the profile with --dump-config using isolated paths and
+no account material. Dumping a configuration does not exercise the Web host,
+the Worker or the GitHub intake path. Schema export on this desktop version
+reported loader tree diagnostics for built-in and Super-agent presets.
+
+## Transition and rollback
+
+- Keep the existing absolute stateDir, immutable UTC cutoverAt, settings
+  revisions and receipt history together. A new empty store loses deduplication.
+  Never point two hosts at the same data, even with different profile names.
+- The Windows local control integration is opt-in. It requires FLINRO_CONTROL
+  to equal the directory specified in src/app/local-control.ts. A persistent
+  hold file there suspends new intake. A pause does not cancel work or replies
+  already in progress. Preserve authenticated loopback-only Web access.
+- The GitHub reader requires a matching repository and server-side creation
+  evidence for both the thread and event. A new comment on an old thread
+  does not qualify. Missing evidence is rejected. Flinro issue 1 is excluded.
+  The command prefix is /yuer07. Keep sender policy in the local configuration.
+- Before switching, ensure the supervisor and panel recognize the desktop
+  executable, profile and plugin digest. Require a drained, stopped original
+  host and a consistent backup. Leave intake paused until runtime compatibility
+  has been verified. Never assume a zero ticket count alone means shutdown.
+- For rollback, keep intake paused and confirm the candidate has exited before
+  restoring the previous launcher and compatible profile. Reconcile any writes
+  before reverting state to avoid duplicate processing. Do not roll back the
+  history boundary or automatically resume intake.
+
+Keep profiles, keys, helper configuration, local logs and ticket data outside Git.

@@ -1209,26 +1209,26 @@ describe('GitHub task-command mode', () => {
     number, title: `Issue ${number}`, state: 'open', created_at: stamp(number), html_url: `https://github.com/acme/widgets/issues/${number}` })
 
   it('requires a first-line command with a request, never quoted commands, prefix lookalikes or marked output', () => {
-    for (const body of ['/yuer00 Fix it', '/yuer00\tFix it', '/yuer00\n修复这个问题', '/yuer00\r\nFix it']) expect(isTaskCommand(body)).toBe(true)
-    for (const body of ['/yuer00', '/yuer00  \n ', '/Yuer00 fix', '/yuerOO fix', '/yuer0 fix', '/yuer000 fix',
-      '/yuer00-other fix', '> /yuer00 fix', '```\n/yuer00 fix\n```',
-      '\n/yuer00 fix', ' /yuer00 fix', '/yuer00 fix\n<!-- dsh-superagent:reply-1 -->',
-      '/yuer00 fix\n<!-- DSH-SUPERAGENT:another-message -->']) expect(isTaskCommand(body)).toBe(false)
-    const trigger = commentTrigger(comment(1, '/yuer00 Fix it', 'AGENT-BOT'), { number: 7, isPr: false }, 'conversation', 'agent-bot', true)
+    for (const body of ['/yuer07 Fix it', '/yuer07\tFix it', '/yuer07\n修复这个问题', '/yuer07\r\nFix it']) expect(isTaskCommand(body)).toBe(true)
+    for (const body of ['/yuer07', '/yuer07  \n ', '/Yuer07 fix', '/yuerOO fix', '/yuer0 fix', '/yuer070 fix',
+      '/yuer07-other fix', '> /yuer07 fix', '```\n/yuer07 fix\n```',
+      '\n/yuer07 fix', ' /yuer07 fix', '/yuer07 fix\n<!-- dsh-superagent:reply-1 -->',
+      '/yuer07 fix\n<!-- DSH-SUPERAGENT:another-message -->']) expect(isTaskCommand(body)).toBe(false)
+    const trigger = commentTrigger(comment(1, '/yuer07 Fix it', 'AGENT-BOT'), { number: 7, isPr: false }, 'conversation', 'agent-bot', true)
     expect(trigger).toMatchObject({ human: true, addressed: 'mention', meta: { taskCommand: true } })
-    expect(commentTrigger(comment(1, '/yuer00 Fix it'), { number: 7, isPr: false }, 'conversation', 'agent-bot').human).toBe(false)
+    expect(commentTrigger(comment(1, '/yuer07 Fix it'), { number: 7, isPr: false }, 'conversation', 'agent-bot').human).toBe(false)
   })
 
   it('polls commands without notifications or observation switches, drops public noise and its own PR description, and deduplicates retries', async () => {
     const h = commandsHost()
-    const good = comment(1, '/yuer00 Fix this issue')
-    const inline = { ...comment(2, '/yuer00 Fix this line'), pull_request_url: 'https://api.github.com/repos/acme/widgets/pulls/8',
+    const good = comment(1, '/yuer07 Fix this issue')
+    const inline = { ...comment(2, '/yuer07 Fix this line'), pull_request_url: 'https://api.github.com/repos/acme/widgets/pulls/8',
       html_url: 'https://github.com/acme/widgets/pull/8#discussion_r2', path: 'src/a.ts', line: 3 }
-    const reads = github(h, { notifications: [], issues: [issue(3, '/yuer00 Implement this'), issue(4, 'ordinary issue'),
-      { ...issue(5, '/yuer00 Quoted original request'), pull_request: { url: 'x' } }, issue(6, '/yuer00 Fix', 'stranger')],
-      'issues/comments': [good, comment(3, '@agent-bot Please fix'), comment(4, '/yuer00 Expand the scope', 'stranger'),
-        comment(5, '/yuer00 Fix\n<!-- dsh-superagent:output -->'),
-        { ...comment(6, '/yuer00 Fix'), user: { login: 'agent-bot', type: 'Bot' } }], 'pulls/comments': [inline] })
+    const reads = github(h, { notifications: [], issues: [issue(3, '/yuer07 Implement this'), issue(4, 'ordinary issue'),
+      { ...issue(5, '/yuer07 Quoted original request'), pull_request: { url: 'x' } }, issue(6, '/yuer07 Fix', 'stranger')],
+      'issues/comments': [good, comment(3, '@agent-bot Please fix'), comment(4, '/yuer07 Expand the scope', 'stranger'),
+        comment(5, '/yuer07 Fix\n<!-- dsh-superagent:output -->'),
+        { ...comment(6, '/yuer07 Fix'), user: { login: 'agent-bot', type: 'Bot' } }], 'pulls/comments': [inline] })
     await pollRound(h)
     expect(h.receive.mock.calls.map(([trigger]) => [trigger.meta.kind, trigger.meta.number])).toEqual([['issue', 3], ['conversation', 7], ['inline', 8]])
     expect(h.receive.mock.calls.every(([trigger]) => trigger.human && trigger.addressed === 'mention')).toBe(true)
@@ -1244,9 +1244,9 @@ describe('GitHub task-command mode', () => {
     const h = commandsHost()
     h.store.tickets.save({ ...openTicket('ticket'), assignments: [{ id: 'a', state: 'running', createdAt: stamp(0) }] })
     subscribed(h, { source: 'github', id: '7' }, { number: 7, isPr: false })
-    const good = comment(1, '/yuer00 Continue the fix')
-    const comments = [good, comment(2, '/yuer00 New requirement', 'stranger'), comment(3, 'Add more work'),
-      comment(4, '/yuer00 Echo\n<!-- dsh-superagent:reply -->'), comment(5, '/super-agent Continue the fix')]
+    const good = comment(1, '/yuer07 Continue the fix')
+    const comments = [good, comment(2, '/yuer07 New requirement', 'stranger'), comment(3, 'Add more work'),
+      comment(4, '/yuer07 Echo\n<!-- dsh-superagent:reply -->'), comment(5, '/super-agent Continue the fix')]
     const routes = { notifications: [notification(7)], issues: [], 'issues/comments': [good], 'pulls/comments': [],
       'issues/7': issue(7, 'Existing discussion'), 'issues/7/comments': comments }
     github(h, routes)
@@ -1257,7 +1257,7 @@ describe('GitHub task-command mode', () => {
     // Removing the sender must block even an existing subscription, which otherwise bypasses the assessment gate.
     const settings = h.store.settings()
     h.store.saveSettings({ ...settings, policy: { ...settings.policy, sources: { ...settings.policy.sources, github: { allowed: [], admission: {} } } } })
-    const followup = { ...comment(8, '/yuer00 Continue after removal'), created_at: new Date().toISOString(), updated_at: new Date().toISOString() }
+    const followup = { ...comment(8, '/yuer07 Continue after removal'), created_at: new Date().toISOString(), updated_at: new Date().toISOString() }
     routes['issues/7/comments'] = [followup]
     routes['issues/comments'] = [followup]
     h.receive.mockClear(); vi.mocked(h.executor.deliver).mockClear()
@@ -1269,8 +1269,8 @@ describe('GitHub task-command mode', () => {
 
   it('shares Issue command identities across notification and repository reads and never imports edited old Issue bodies', async () => {
     const h = commandsHost()
-    const fresh = issue(7, '/yuer00 Fix this')
-    const old = { ...issue(8, '/yuer00 Added by edit'), created_at: stamp(-5) }
+    const fresh = issue(7, '/yuer07 Fix this')
+    const old = { ...issue(8, '/yuer07 Added by edit'), created_at: stamp(-5) }
     github(h, { notifications: [notification(7), notification(8)], issues: [fresh, old], 'issues/7': fresh, 'issues/8': old,
       'issues/comments': [], 'pulls/comments': [] })
     await pollRound(h)
@@ -1288,7 +1288,7 @@ describe('GitHub task-command mode', () => {
     await expect(pollRound(h)).rejects.toThrow('temporary')
     expect(h.state.get(KV.github.stream('comments'))?.started.commands).toBe(new Date(first).toISOString())
     vi.setSystemTime(first + 120_000)
-    routes['issues/comments'] = [{ ...comment(1, '/yuer00 Posted during the outage'), created_at: new Date(first + 60_000).toISOString(), updated_at: new Date(first + 60_000).toISOString() }]
+    routes['issues/comments'] = [{ ...comment(1, '/yuer07 Posted during the outage'), created_at: new Date(first + 60_000).toISOString(), updated_at: new Date(first + 60_000).toISOString() }]
     await pollRound(h)
     expect(h.receive).toHaveBeenCalledTimes(1)
     const settings = h.store.settings()
@@ -1308,7 +1308,7 @@ describe('GitHub task-command mode', () => {
     h.store.saveSettings({ ...settings, sources: { ...settings.sources, github: { enabled: true, config: { commandsOnly: initial, observeComments: true } } } })
     const baseline = { since: stamp(0), started: { comments: stamp(0), ...(initial ? { commands: stamp(0) } : {}) } }
     h.state.set(KV.github.stream('comments'), baseline)
-    const received = comment(1, '/yuer00 Fix it', 'alice')
+    const received = comment(1, '/yuer07 Fix it', 'alice')
     github(h, { notifications: [], issues: [], 'pulls/comments': [], 'issues/comments': () => {
       const current = h.store.settings()
       h.store.saveSettings({ ...current, sources: { ...current.sources, github: { enabled: true, config: { commandsOnly: !initial, observeComments: true } } } })
@@ -1323,10 +1323,10 @@ describe('GitHub task-command mode', () => {
     const h = commandsHost(), settings = h.store.settings()
     h.store.saveSettings({ ...settings, policy: { ...settings.policy, sources: { ...settings.policy.sources,
       github: { allowed: [{ id: 'agent-bot' }, { id: 'alice' }], admission: {} } } } })
-    const pr = { ...openPull(9), user: { login: 'alice', type: 'User' }, body: '/yuer00 PR delivery text', created_at: stamp(1) }
+    const pr = { ...openPull(9), user: { login: 'alice', type: 'User' }, body: '/yuer07 PR delivery text', created_at: stamp(1) }
     github(h, { notifications: [notification(9, 'pulls')], issues: [{ ...issue(9, pr.body, 'alice'), pull_request: { url: 'x' } }],
       'issues/comments': [], 'pulls/comments': [], 'pulls/9': pr,
-      'issues/9/comments': [comment(2, '/yuer00 Please review the PR', 'alice', 9)] })
+      'issues/9/comments': [comment(2, '/yuer07 Please review the PR', 'alice', 9)] })
     await pollRound(h)
     expect(h.receive.mock.calls.map(([trigger]) => trigger.meta.kind)).toEqual(['conversation'])
   })
