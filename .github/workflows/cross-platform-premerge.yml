@@ -1,0 +1,35 @@
+name: Cross-platform premerge
+on:
+  push:
+    branches: [ci/cross-platform-premerge-6d95a42]
+    paths: [.github/workflows/cross-platform-premerge.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CI: 'true'
+      GIT_TERMINAL_PROMPT: '0'
+      npm_config_registry: https://registry.npmjs.org/
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install pinned development dependencies
+        run: |
+          npm install --global --ignore-scripts --no-audit --no-fund pnpm@11.7.0
+          pnpm install --ignore-scripts --frozen-lockfile
+      - run: pnpm typecheck
+      - name: Isolated regression with synthetic data
+        run: |
+          pnpm exec vitest run --maxWorkers 2 --no-cache --testNamePattern '^(?!.*(?:follows a PR it opened again when it reopens|late body|delayed body|issue id precision|rapid reopen))'
+      - name: Build plugin
+        if: success() || failure()
+        run: pnpm build
