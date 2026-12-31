@@ -8,10 +8,9 @@
   config:
     # Windows example D:/Projects/Example/state or Linux example /srv/example/state.
     stateDir: <new absolute state directory>
-    cutoverAt: '<UTC cutover ending in Z>'
     githubCommands: ['/yuer07']
     githubMentions: false
     githubExcludedThreads: []
-# Do not enable other sources without compatible thread provenance.
+# Feishu is optional. Configure a bot-only lark-cli and sender policy before enabling intake.
 # - id: dsh-superagent-feishu
 #   disabled: false

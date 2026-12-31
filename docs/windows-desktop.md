@@ -29,30 +29,26 @@ reported loader tree diagnostics for built-in and Super-agent presets.
 
 ## Transition and rollback
 
-- Keep the existing absolute stateDir, immutable UTC cutoverAt, settings
-  revisions and receipt history together. A new empty store loses deduplication.
-  Never point two hosts at the same data, even with different profile names.
+- Use an empty stateDir on first migration. Keep the old instance stopped and backed up.
+  Do not copy an old database or marker. A fresh store has no previous deduplication history.
+  Restarts of the same v2 profile resume work, evaluations and pending deliveries.
+  Keep the state directory, repository and intake rules together.
 - The Windows local control integration is opt-in. It requires FLINRO_CONTROL
   to equal the directory specified in src/app/local-control.ts. A persistent
   hold file there suspends new intake. A pause does not cancel work or replies
   already in progress. Preserve authenticated loopback-only Web access.
-- The GitHub reader requires a matching repository and server-side creation
-  evidence for both the thread and event. A new comment on an old thread
-  does not qualify. Missing evidence is rejected. No repository or issue
-  number is special. The effective Windows boundary is the first saved
-  release of command intake, at or after the configured UTC cutover.
-  Optional profile setting `githubExcludedThreads` accepts a list of
-  `owner/repository#number` entries (empty by default). Changing that
-  list requires a new state directory and cutover.
-  The command prefix is /yuer07. Keep sender policy in the local configuration.
+- GitHub uses stream baselines, cursors and event IDs. New comments and edits
+  on old threads can qualify. Configure optional `githubExcludedThreads`
+  before first start. For Flinro, merge [the required exclusion](../examples/flinro.cordis.patch.yml)
+  into the new profile before enabling GitHub. Never import the old assignment.
+  Use /yuer07 and review the sender list in the local settings.
 - Before switching, ensure the supervisor and panel recognize the desktop
   executable, profile and plugin digest. Require a drained, stopped original
   host and a consistent backup. Leave intake paused until runtime compatibility
   has been verified. Never assume a zero ticket count alone means shutdown.
 - For rollback, keep intake paused and confirm the candidate has exited before
   restoring the previous launcher and compatible profile. Reconcile any writes
-  before reverting state to avoid duplicate processing. Do not roll back the
-  history boundary or automatically resume intake.
+  before reverting state to avoid duplicate processing. Do not automatically resume intake.
 
 Keep profiles, keys, helper configuration, local logs and ticket data outside Git.
 

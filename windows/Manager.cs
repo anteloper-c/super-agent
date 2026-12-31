@@ -173,7 +173,7 @@ class App : ApplicationContext {
     model.Text=valid?(modelId=="deepseek-flash"?"DeepSeek Flash":modelId):"—";
     runtime.Text=valid?(desktop?"桌面客户端 CLI":"独立 CLI")+"     PID "+pid:"Windows 本机    ·    手动启动";
     details.Text=valid?"待处理线程  "+Num(status,"threads")+"       后台操作  "+(Get(status,"effects")=="True"?"有":"无")+"       回环端口  13080":"本机管理地址    127.0.0.1:13080";
-    caption.Text=draining?"等待工单和回执完成，恢复接单可取消停机。":valid&&Get(status,"review")=="True"?"停机受阻，请在 Web 面板检查未完成工单和待发回执。":uncertain?"请检查实例 review 目录内的 host-status.json。":phase=="off"?(File.Exists(Control+"hold")?"启动后仍暂停接单，确认服务正常后可手动恢复。":"关闭窗口只隐藏到托盘。停止服务请选择安全停机。"):held?"不接收新指令，已接工单仍可执行和回帖。":phase=="ready"?"只响应 anteloper-c 在 Flinro 新线程中的 /yuer07 指令。":phase=="error"?"请在 Web 面板查看异常组件。":"请等待宿主和 GitHub 连接就绪。";
+    caption.Text=draining?"等待工单和回执完成，恢复接单可取消停机。":valid&&Get(status,"review")=="True"?"停机受阻，请在 Web 面板检查未完成工单和待发回执。":uncertain?"请检查实例 review 目录内的 host-status.json。":phase=="off"?(File.Exists(Control+"hold")?"启动后仍暂停接单，确认服务正常后可手动恢复。":"关闭窗口只隐藏到托盘。停止服务请选择安全停机。"):held?"不接收新指令，已接工单仍可执行和回帖。":phase=="ready"?"按来源和发令名单接单，GitHub 指令为 /yuer07。":phase=="error"?"请在 Web 面板查看异常组件。":"请等待宿主和 GitHub 连接就绪。";
     start.Enabled=startItem.Enabled=!live&&!starting&&!uncertain;
     webEnabled=valid&&desktop&&Get(status,"webState")!="";
     if(webSent>0 && (!valid || generation>webSent))webSent=0;

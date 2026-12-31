@@ -1,6 +1,6 @@
 /** Pull request binding, lifecycle observation, and terminal IM notification helpers. */
 import { z } from 'zod'
-import { eligible, after } from '../history.ts'
+import { matchesThread } from '../github-exclusions.ts'
 import { key, liveTicket, type Follow, type OutboundMessage, type ThreadFact, type Ticket } from '../core/index.ts'
 import type { Deployment } from '../deployment.ts'
 import { sameName } from '../infra/text.ts'
@@ -17,9 +17,7 @@ const PullSchema = z.looseObject({
 export type Pull = z.infer<typeof PullSchema> & { number: number }
 export const readPull = async (ctx: SourceContext, number: number, signal?: AbortSignal): Promise<Pull> =>
   ctx.commands.withSignal(signal).api(PullSchema, `pulls/${number}`).then(pr => {
-    if (!eligible(ctx.deployment, pr, true, number)) throw new Error('PR outside the intake boundary')
-    if ((pr.merged || pr.state === 'closed') && !after(ctx.deployment.cutoverAt, pr.created_at, pr.merged ? pr.merged_at : pr.closed_at))
-      throw new Error('Missing or invalid PR terminal event time')
+    if (!matchesThread(ctx.deployment, pr, true, number)) throw new Error('Unexpected or excluded PR')
     return pr
   })
 const pullNumber = (thread: string): number | undefined => thread.startsWith(`${SOURCE}:`) ? Number(thread.slice(SOURCE.length + 1)) : undefined

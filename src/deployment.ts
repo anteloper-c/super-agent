@@ -20,8 +20,7 @@ const absolute = (description: string) => s.transform(s.string(), value => {
 export const Config = s.object({
   githubCommands: s.array(s.string()).default([DEFAULT_COMMAND]).description('Exact first-line commands for this instance.'),
   githubMentions: s.boolean().default(false).description('Also allow an explicit first-line @agent request from a listed sender.'),
-  githubExcludedThreads: s.array(s.string()).default([]).description('Additional denied threads in owner/repository#number form.'),
-  cutoverAt: s.string().default('').description('Exclusive UTC thread creation boundary. Missing or invalid disables the runtime.'),
+  githubExcludedThreads: s.array(s.string()).default([]).description('Optional denied threads in owner/repository#number form.'),
   stateDir: absolute('Directory for the database, locks, worker shims, the agent\'s git configuration and, by default, the ticket directories.').required(),
   promptMaxChars: s.number().min(LIMITS.promptMaxChars.min).max(LIMITS.promptMaxChars.max).step(1).default(100000)
     .description('Largest saved prompt configuration, in characters.').volatile(),
@@ -33,7 +32,6 @@ export const Config = s.object({
 export type DeploymentConfig = ReturnType<typeof Config>
 export interface Machine {
   readonly githubRules?: GithubRules
-  readonly cutoverAt: string
   stateDir: string
   promptMaxChars: Volatile<number>
   admissionContextMaxPages: Volatile<number>
@@ -51,7 +49,7 @@ export function machineOf(config: DeploymentConfig): Machine {
   if (unknown.length) throw new Error(`dsh-superagent configuration has keys it does not use: ${unknown.map(key => MOVED[key] ? `${key} (now ${MOVED[key]})` : key).join(', ')}; docs/006-deployment.md lists the keys`)
   const { stateDir, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs } = config
   const rules = githubRules(config.githubCommands, config.githubMentions, config.githubExcludedThreads)
-  return { stateDir, githubRules: rules, cutoverAt: config.cutoverAt, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs }
+  return { stateDir, githubRules: rules, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs }
 }
 
 export const GithubAccountsSchema = z.object({

@@ -4,8 +4,6 @@ import { Config, machineOf } from '../src/deployment.ts'
 import { excluded } from '../src/github-exclusions.ts'
 import { defaults, explicitKind, githubRules } from '../src/github-rules.ts'
 import { issueTrigger } from '../src/sources/github-trigger.ts'
-import { firstRelease } from '../src/history.ts'
-import type { SettingsVersion } from '../src/app/store.ts'
 
 const agent = 'sample-agent'
 const repo = 'example/project'
@@ -49,15 +47,5 @@ describe('portable GitHub trigger settings', () => {
     expect(request.human).toBe(true)
     expect(issueTrigger({ ...sample, body: '@sample-agent fix',
       user: { login: 'bot', type: 'Bot' } }, agent, true, mixed).human).toBe(false)
-  })
-  it('uses first enabled revision in either mode, independently of the OS', () => {
-    const d = { repository: repo, cutoverAt: '2026-01-01T00:00:00Z' }
-    for (const commandsOnly of [true, false]) {
-      const at = '2026-01-02T00:00:00Z'
-      const saved = { revision: 1, savedAt: at, settings: { paused: false, sources: { github: {
-        enabled: true, config: { repository: repo, commandsOnly },
-      } } } } as unknown as SettingsVersion
-      expect(firstRelease(d, 1, () => saved)).toBe(at)
-    }
   })
 })

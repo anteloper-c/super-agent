@@ -181,8 +181,7 @@ export class Settings {
     const notified = [...effects.keys()]
     store.atomic(() => {
       store.saveSettings(SettingsSchema.parse(settings), { source: origin, block, policyVersion: after, policyChanged: before !== after, notified })
-      // Before first binding no main session exists. A queued settings notice would survive
-      // the setup restart, where the strict unfinished-work check must still reject every effect.
+      // The first panel binding has no main session to notify.
       const initialPanel = origin === 'panel' && !this.host.setup.configured()
         && old.paused && settings.paused && !old.sources.github?.config.repository && !old.sources.github?.config.cli
         && old.sources.github?.enabled === false && settings.sources.github?.enabled === false
