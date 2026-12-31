@@ -88,7 +88,7 @@ Run the profile-creation command only for a new installation. If the profile alr
 
 ## Machine configuration
 
-Use a fresh directory for initial migration to source-state-v2. See [Windows transition notes](windows-desktop.md) for recovery, optional GitHub exclusions and the required Flinro profile override. Use the same state on subsequent restarts. Eligible unfinished work and pending deliveries may resume. Feishu has its own chat and sender policy. It does not need GitHub thread metadata.
+Use a fresh directory for initial migration to source-state-v2. See the Windows transition notes in `docs/windows-desktop.md` for recovery, optional GitHub exclusions and the required Flinro profile override. Use the same state on subsequent restarts. Eligible unfinished work and pending deliveries may resume. Feishu has its own chat and sender policy. It does not need GitHub thread metadata.
 
 Copy [examples/profile.cordis.patch.yml](../examples/profile.cordis.patch.yml) to `~/.dsh/profiles/superagent/cordis.patch.yml`, replacing that file, and replace every `<placeholder>`. For Feishu, also enable the `dsh-superagent-feishu` entry there. The `webserver` entry sets the panel's port.
 

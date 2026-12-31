@@ -37,15 +37,21 @@ function host(overrides: Partial<SourceContextDeps> = {}) {
   const outbox = { send: () => {}, status: () => undefined, withdraw: () => {} }
   const engine = new Engine({ repo: store, scope: sources, policy: () => settingsPolicy(store.settings(), sources), assessor, executor, outbox })
   const commands = new Commands(() => deployment, {}, new AbortController().signal)
-  const receive = vi.fn(async (trigger: Trigger) => { const result = engine.receive(trigger); engine.evaluateDue(); return result })
+  const recordTrigger = vi.fn((trigger: Trigger) => engine.receive(trigger))
+  const receive = async (trigger: Trigger) => { const result = recordTrigger(trigger); engine.evaluateDue(); return result }
   // Record outbound messages in the store without sending them.
   const parts: SourceContextDeps = { store, engine, outbox: { send: message => { store.receipts.add(message) } }, commands, sources, deployment,
-    ready: Promise.resolve(), configured: () => true, receive, ...overrides }
+    ready: Promise.resolve(), configured: () => true, receive,
+    receiveGuarded: prepare => store.atomic(() => {
+      const result = recordTrigger(prepare())
+      if (result === 'stored') store.afterCommit(() => engine.evaluateDue())
+      return result
+    }), ...overrides }
   // The Sources' functions take the context; plugin entries and kind callbacks take the host, which builds each kind's context.
   const value = { ...parts, context: (kind: { kind: string; health: readonly string[] }) => sourceContextOf(parts, kind) }
   const context = sourceContextOf(parts, { kind: 'feishu', health: ['github', 'feishu', 'history'] })
   const health = overrides.sources ? healthOf.get(overrides.sources)!.all : board.all
-  return { ...value, ...context, health, store, engine, commands: parts.commands, receive, executor }
+  return { ...value, ...context, health, store, engine, commands: parts.commands, receive: recordTrigger, executor }
 }
 const healthOf = new WeakMap<SourceRegistry, HealthBoard>()
 function emptyRegistry(): SourceRegistry {
@@ -65,6 +71,8 @@ const endedPull = (number: number, at: string, merged = true): Pull =>
   ({ ...openPull(number), state: 'closed', merged, ...merged ? { merged_at: at } : { closed_at: at } })
 const agentsPull = (number: number, ref: string): Pull =>
   ({ ...openPull(number), user: { login: 'agent-bot' }, head: { sha: 'abc', ref, repo: { full_name: 'acme/widgets' } } })
+const pullRoot = (number: number) => ({ id: 1000 + number, state: 'open', number, title: 'Fix', body: '', created_at: '2026-08-01T00:00:00Z',
+  html_url: `https://github.com/acme/widgets/pull/${number}`, user: { login: 'carol' }, pull_request: { url: 'x' } })
 const openPull = (number: number) => ({ number, title: 'Fix the margin', state: 'open',
   html_url: `https://github.com/acme/widgets/pull/${number}`, user: { login: 'carol' },
   head: { sha: 'abc', ref: 'fix', repo: { full_name: 'acme/widgets' } } })
@@ -482,8 +490,9 @@ describe('github source', () => {
     const thread: Thread = { key: 'github:7', ref: { source: 'github', id: '7' }, createdAt: '2026-09-01T00:00:00Z',
       lastAt: new Date().toISOString(), subscriptions: ['t'], correlated: [], pending: [], meta: { number: 7, isPr: true } }
     h.store.threads.save(thread)
-    const comment = (id: number, login: string, at: string, body: string) => ({ id, body, user: { login }, created_at: at, updated_at: at })
-    github(h, { 'issues/7': { ...issue(7, { title: 'Fix the margin' }), pull_request: { url: 'x' } }, 'pulls/7': openPull(7),
+    const comment = (id: number, login: string, at: string, body: string) => ({ id, body, user: { login },
+      html_url: 'https://github.com/acme/widgets/pull/7#issuecomment-' + id, created_at: at, updated_at: at })
+    github(h, { 'issues/7': { ...pullRoot(7), title: 'Fix the margin' }, 'pulls/7': openPull(7),
       'issues/7/comments': [comment(1, 'agent-bot', '2026-09-01T01:00:00Z', 'mine'), comment(2, 'a', '2026-08-01T00:00:00Z', 'old'),
         comment(3, 'b', '2026-09-01T02:00:00Z', 'new')] })
     await pollGithubThreads(h)
@@ -502,13 +511,13 @@ describe('github source', () => {
       meta: { number: 7, isPr: false, title: 'Login fails' } })
     const ended = (ago: number) => h.store.tickets.save({ ...openTicket('t1'),
       ended: { at: new Date(Date.now() - ago).toISOString(), by: 'executor', reason: 'merged', outcome: 'merged' } })
-    const reads = github(h, {})
+    const reads = github(h, { 'issues/7': issue(7) })
     ended(3 * day)
     await pollGithubThreads(h)
-    expect(bare(reads)).toEqual(['issues/7/comments'])
+    expect(bare(reads)).toEqual(['issues/7', 'issues/7/comments'])
     ended(15 * day)
     await pollGithubThreads(h)
-    expect(bare(reads)).toEqual(['issues/7/comments'])
+    expect(bare(reads)).toEqual(['issues/7', 'issues/7/comments'])
     h.store.close()
   })
   it('polls a subscribed Thread while a live ticket follows it or its last Trigger is under two weeks old', async () => {
@@ -517,18 +526,18 @@ describe('github source', () => {
     const thread = (lastAt: number, subscriptions = ['t']) => h.store.threads.save({ key: 'github:7', ref: { source: 'github', id: '7' },
       createdAt: '2026-09-01T00:00:00Z', lastAt: new Date(Date.now() - lastAt).toISOString(),
       subscriptions, correlated: [], pending: [], meta: { number: 7, isPr: false, title: 'Login fails' } })
-    const reads = github(h, {})
+    const reads = github(h, { 'issues/7': issue(7) })
     thread(15 * day)
     await pollGithubThreads(h)
     expect(reads).toEqual([])
     thread(13 * day)
     await pollGithubThreads(h)
-    expect(bare(reads)).toEqual(['issues/7/comments'])
+    expect(bare(reads)).toEqual(['issues/7', 'issues/7/comments'])
     // A live ticket keeps a quiet Thread polled.
     h.store.tickets.save(openTicket('t9'))
     thread(15 * day, ['t9'])
     await pollGithubThreads(h)
-    expect(bare(reads)).toEqual(['issues/7/comments', 'issues/7/comments'])
+    expect(bare(reads)).toEqual(['issues/7', 'issues/7/comments', 'issues/7', 'issues/7/comments'])
     h.store.close()
   })
   it('takes in a review decision without a body and skips a plain review comment without one', async () => {
@@ -536,9 +545,9 @@ describe('github source', () => {
     h.store.threads.save({ key: 'github:7', ref: { source: 'github', id: '7' }, createdAt: '2026-09-01T00:00:00Z',
       lastAt: new Date().toISOString(), subscriptions: ['t'], correlated: [], pending: [], meta: { number: 7, isPr: true,
       title: 'Fix the margin' } })
-    github(h, { 'pulls/7': openPull(7), 'pulls/7/reviews': [
-      { id: 4, state: 'APPROVED', commit_id: 'abc123', user: { login: 'carol', type: 'User' }, submitted_at: '2026-09-02T00:00:00Z' },
-      { id: 5, state: 'COMMENTED', commit_id: 'abc123', body: '', user: { login: 'dave', type: 'User' }, submitted_at: '2026-09-02T00:01:00Z' },
+    github(h, { 'issues/7': pullRoot(7), 'pulls/7': openPull(7), 'pulls/7/reviews': [
+      { id: 4, html_url: 'https://github.com/acme/widgets/pull/7#pullrequestreview-4', state: 'APPROVED', commit_id: 'abc123', user: { login: 'carol', type: 'User' }, submitted_at: '2026-09-02T00:00:00Z' },
+      { id: 5, html_url: 'https://github.com/acme/widgets/pull/7#pullrequestreview-5', state: 'COMMENTED', commit_id: 'abc123', body: '', user: { login: 'dave', type: 'User' }, submitted_at: '2026-09-02T00:01:00Z' },
     ] })
     await pollGithubThreads(h)
     expect(h.receive).toHaveBeenCalledTimes(1)
@@ -686,7 +695,8 @@ describe('github source', () => {
     h.store.threads.save({ key: 'github:7', ref: { source: 'github', id: '7' }, createdAt: '2026-09-01T00:00:00Z',
       lastAt: new Date().toISOString(), subscriptions: ['t'], correlated: [], pending: [], meta: { number: 7, isPr: false,
       title: 'Login fails' } })
-    github(h, { notifications: refused(503, 'Service Unavailable'), 'issues/7/comments': [{ id: 3, body: 'still broken',
+    github(h, { notifications: refused(503, 'Service Unavailable'), 'issues/7': issue(7), 'issues/7/comments': [{ id: 3, body: 'still broken',
+      html_url: 'https://github.com/acme/widgets/issues/7#issuecomment-3',
       user: { login: 'b', type: 'User' }, created_at: '2026-09-02T00:00:00Z', updated_at: '2026-09-02T00:00:00Z' }] })
     await expect(pollRound(h)).rejects.toThrow('HTTP 503')
     expect(h.receive).toHaveBeenCalledWith(expect.objectContaining({ text: 'still broken' }))
@@ -741,6 +751,7 @@ describe('github source', () => {
     vi.mocked(h.commands.run).mockImplementation(async (_program, args) => {
       const path = args[1]!.replace(/^repos\/acme\/widgets\//, '').split('?')[0]!
       if (path === 'notifications') return 'HTTP/2.0 200 OK\r\n\r\n[]'
+      if (path === 'issues/5') return JSON.stringify(issue(5))
       if (path === 'issues/5/comments' || path === 'pulls/7') throw refused(410, 'Gone')
       if (path === 'pulls/8') throw refused(502, 'Bad Gateway')
       return JSON.stringify(args.includes('--slurp') ? [[]] : [])
@@ -751,6 +762,7 @@ describe('github source', () => {
     vi.mocked(h.commands.run).mockImplementation(async (_program, args) => {
       const path = args[1]!.replace(/^repos\/acme\/widgets\//, '').split('?')[0]!
       if (path === 'notifications') return 'HTTP/2.0 200 OK\r\n\r\n[]'
+      if (path === 'issues/5') return JSON.stringify(issue(5))
       if (path === 'issues/5/comments' || path === 'pulls/7' || path === 'pulls/8') throw refused(410, 'Gone')
       return JSON.stringify(args.includes('--slurp') ? [[]] : [])
     })
@@ -913,11 +925,11 @@ describe('github source', () => {
   it('reads a PR that a notification names by its Issue address as the PR', async () => {
     const h = host()
     h.store.set('github-since', '2026-09-08T00:00:00.000Z')
-    const review = { id: 4, state: 'APPROVED', commit_id: 'abc', user: { login: 'carol', type: 'User' },
+    const review = { id: 4, html_url: 'https://github.com/acme/widgets/pull/9#pullrequestreview-4', state: 'APPROVED', commit_id: 'abc', user: { login: 'carol', type: 'User' },
       submitted_at: '2026-09-09T00:00:00Z' }
-    const reads = github(h, { notifications: [notification(9)], 'issues/9': { ...issue(9), pull_request: { url: 'x' } },
+    const reads = github(h, { notifications: [notification(9)], 'issues/9': pullRoot(9),
       'pulls/9/reviews': [review],
-      'pulls/9': { title: 'Fix', state: 'open', html_url: 'https://github.com/acme/widgets/pull/9', user: { login: 'carol' },
+      'pulls/9': { number: 9, title: 'Fix', state: 'open', html_url: 'https://github.com/acme/widgets/pull/9', user: { login: 'carol' },
         head: { sha: 'abc', ref: 'fix', repo: null } } })
     await pollRound(h)
     expect(bare(reads)).toEqual(['notifications', 'issues/9', 'pulls/9', 'issues/9/comments', 'pulls/9/comments', 'pulls/9/reviews'])
@@ -1188,6 +1200,7 @@ describe('feishu event consumer', () => {
 })
 
 describe('GitHub task-command mode', () => {
+  const commandKey = 'commands:' + JSON.stringify([['/yuer07'], false])
   const active: ReturnType<typeof host>[] = []
   beforeEach(() => { vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date('2026-12-12T12:00:00Z')) })
   afterEach(() => { active.splice(0).forEach(h => h.store.close()); vi.useRealTimers(); vi.restoreAllMocks() })
@@ -1197,7 +1210,7 @@ describe('GitHub task-command mode', () => {
     const settings = h.store.settings()
     h.store.saveSettings({ ...settings, sources: { ...settings.sources, github: { enabled: true, config: { commandsOnly: true } } },
       policy: { ...settings.policy, sources: { ...settings.policy.sources, github: { allowed: [{ id: 'agent-bot' }], admission: {} } } } })
-    for (const stream of ['issues', 'comments', 'review-comments']) h.state.set(KV.github.stream(stream), { since: stamp(0), started: { commands: stamp(0) } })
+    for (const stream of ['issues', 'comments', 'review-comments']) h.state.set(KV.github.stream(stream), { since: stamp(0), started: { [commandKey]: stamp(0) } })
     h.state.set(KV.github.since, stamp(0))
     return h
   }
@@ -1224,7 +1237,7 @@ describe('GitHub task-command mode', () => {
     const good = comment(1, '/yuer07 Fix this issue')
     const inline = { ...comment(2, '/yuer07 Fix this line'), pull_request_url: 'https://api.github.com/repos/acme/widgets/pulls/8',
       html_url: 'https://github.com/acme/widgets/pull/8#discussion_r2', path: 'src/a.ts', line: 3 }
-    const reads = github(h, { notifications: [], issues: [issue(3, '/yuer07 Implement this'), issue(4, 'ordinary issue'),
+    const reads = github(h, { notifications: [], 'issues/7': issue(7, 'Discussion'), 'issues/8': pullRoot(8), issues: [issue(3, '/yuer07 Implement this'), issue(4, 'ordinary issue'),
       { ...issue(5, '/yuer07 Quoted original request'), pull_request: { url: 'x' } }, issue(6, '/yuer07 Fix', 'stranger')],
       'issues/comments': [good, comment(3, '@agent-bot Please fix'), comment(4, '/yuer07 Expand the scope', 'stranger'),
         comment(5, '/yuer07 Fix\n<!-- dsh-superagent:output -->'),
@@ -1237,7 +1250,7 @@ describe('GitHub task-command mode', () => {
     const count = h.receive.mock.results.length
     await pollRound(h)
     expect(await Promise.all(h.receive.mock.results.slice(count).map(result => result.value))).toEqual(['duplicate', 'duplicate', 'duplicate'])
-    expect(h.state.get(KV.github.stream('comments'))).toMatchObject({ since: cursorAt(stamp(6)), started: { commands: stamp(0) } })
+    expect(h.state.get(KV.github.stream('comments'))).toMatchObject({ since: cursorAt(stamp(6)), started: { [commandKey]: stamp(0) } })
   })
 
   it('applies the same authorization and output rules to notifications and subscribed follow-ups before reaching workers', async () => {
@@ -1283,10 +1296,10 @@ describe('GitHub task-command mode', () => {
     for (const stream of ['issues', 'comments', 'review-comments']) h.state.set(KV.github.stream(stream), undefined)
     vi.useFakeTimers({ toFake: ['Date'] })
     const first = Date.now()
-    const routes: Record<string, unknown> = { notifications: [], issues: [], 'issues/comments': refused(503, 'temporary'), 'pulls/comments': [] }
+    const routes: Record<string, unknown> = { notifications: [], issues: [], 'issues/7': issue(7, 'Discussion'), 'issues/comments': refused(503, 'temporary'), 'pulls/comments': [] }
     github(h, routes)
     await expect(pollRound(h)).rejects.toThrow('temporary')
-    expect(h.state.get(KV.github.stream('comments'))?.started.commands).toBe(new Date(first).toISOString())
+    expect(h.state.get(KV.github.stream('comments'))?.started[commandKey]).toBe(new Date(first).toISOString())
     vi.setSystemTime(first + 120_000)
     routes['issues/comments'] = [{ ...comment(1, '/yuer07 Posted during the outage'), created_at: new Date(first + 60_000).toISOString(), updated_at: new Date(first + 60_000).toISOString() }]
     await pollRound(h)
@@ -1299,14 +1312,14 @@ describe('GitHub task-command mode', () => {
     vi.setSystemTime(first + 240_000)
     await pollRound(h)
     expect(h.receive).not.toHaveBeenCalled()
-    expect(h.state.get(KV.github.stream('comments'))?.started.commands).toBe(new Date(first + 240_000).toISOString())
+    expect(h.state.get(KV.github.stream('comments'))?.started[commandKey]).toBe(new Date(first + 240_000).toISOString())
   })
 
   it.each([true, false])('does not ingest or move a stream cursor when command mode changes during its API read (initially %s)', async initial => {
     const h = commandsHost()
     const settings = h.store.settings()
     h.store.saveSettings({ ...settings, sources: { ...settings.sources, github: { enabled: true, config: { commandsOnly: initial, observeComments: true } } } })
-    const baseline = { since: stamp(0), started: { comments: stamp(0), ...(initial ? { commands: stamp(0) } : {}) } }
+    const baseline = { since: stamp(0), started: { comments: stamp(0), ...(initial ? { [commandKey]: stamp(0) } : {}) } }
     h.state.set(KV.github.stream('comments'), baseline)
     const received = comment(1, '/yuer07 Fix it', 'alice')
     github(h, { notifications: [], issues: [], 'pulls/comments': [], 'issues/comments': () => {
@@ -1361,6 +1374,8 @@ describe('observing the GitHub repository', () => {
       const listed = (list: unknown[] | undefined) => `HTTP/2.0 200 OK\r\nETag: "same"\r\n\r\n${JSON.stringify(list ?? [])}`
       if (bare === 'notifications') return 'HTTP/2.0 200 OK\r\n\r\n[]'
       if (args.includes('If-None-Match: "same"')) throw commandError({ stderr: 'gh: HTTP 304', code: 1 })
+      if (bare === 'issues/7') return JSON.stringify(issue(7))
+      if (bare === 'issues/9') return JSON.stringify(pullRoot(9))
       if (bare === 'issues') return listed(answers.issues)
       if (bare === 'issues/comments') return listed(answers.comments)
       if (bare === 'pulls/comments') return listed(answers.reviewComments)
@@ -1379,7 +1394,7 @@ describe('observing the GitHub repository', () => {
     h.store.set('github-stream:issues', { since: at(0), started: { issues: at(0), pulls: at(0) } })
     const calls = repository(h, { issues: [issue(3, { created_at: at(-24), updated_at: at(1) }),
       issue(4, { created_at: at(2), updated_at: at(2) }),
-      { ...issue(5, { created_at: at(3), updated_at: at(3) }), pull_request: { url: 'x' } },
+      { ...issue(5, { created_at: at(3), updated_at: at(3), html_url: 'https://github.com/acme/widgets/pull/5' }), pull_request: { url: 'x' } },
       issue(6, { created_at: at(4), updated_at: at(4), user: { login: 'agent-bot', type: 'User' } })] })
     await pollRound(h)
     // #3 was opened before the Source observed Issues, and #6 is the agent's own.

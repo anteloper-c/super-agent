@@ -292,10 +292,12 @@ function issueHistory(ctx: SourceContext, number: number) {
   return undefined
 }
 
+/** Roll back the prepared trigger when the thread has already been handled or is unavailable. */
 class IssueIntakeRefused extends Error {
   constructor(readonly status: 'known_thread' | 'unavailable') { super(status) }
 }
 
+/** Reject intake if the host cannot atomically check the source and store its trigger. */
 class GuardedIntakeUnavailable extends Error {
   constructor() { super('GitHub requires a host with transactional receiveGuarded support') }
 }
